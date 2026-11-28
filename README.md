@@ -36,7 +36,7 @@ instead.
 
 ## Build from source
 
-Requires Node.js (v18+), `pnpm` v9, and Python 3.9+ (`pytest` for tests).
+Requires Node.js (v18+), `pnpm` v10 or newer (tested on v12; it reads the overrides and peer rules in `pnpm-workspace.yaml`), and Python 3.9+ (`pytest` for tests).
 
 ```bash
 pnpm install --frozen-lockfile
