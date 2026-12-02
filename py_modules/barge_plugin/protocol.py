@@ -13,11 +13,16 @@ ignores any other unknown top-level field on a machine-state document, so a
 newer daemon cannot break state reads. A wrong schema name or version, a missing
 required field, or a wrong type still fails. Writes always use the current
 documents.
+
+The presence result is read the same additive way: the hold refresh runs
+unattended in the background, so an extra field from a newer daemon must not
+silently stop it holding.
 """
 
 from __future__ import annotations
 
 import json
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Dict, List, Literal, Optional
 
@@ -39,12 +44,16 @@ PAIR_APPROVED_SCHEMA = "barge.pair-approved/1"
 PAIR_DENIED_SCHEMA = "barge.pair-denied/1"
 CLIENTS_SCHEMA = "barge.clients/1"
 CLIENT_REVOKED_SCHEMA = "barge.client-revoked/1"
+PRESENCE_RESULT_SCHEMA = "barge.presence-result/1"
 DAEMON_ERROR_SCHEMA = "barge.daemon-error/1"
 
 DEFAULT_DAEMON_PORT = 9777
 DEFAULT_POWER_DELAY_S = 15
 MAX_POWER_DELAY_S = 3600
 MACHINE_ID_HEX_LEN = 32
+MIN_PRESENCE_TTL_S = 30
+MAX_PRESENCE_TTL_S = 900
+MAX_PRESENCE_REASON_BYTES = 200
 
 PowerActionKind = Literal["sleep", "restart", "shutdown"]
 PowerState = Literal["awake", "asleep", "unknown"]
@@ -315,6 +324,14 @@ class ClientRevoked:
     client_id: str
 
 
+@dataclass(frozen=True)
+class PresenceResult:
+    """Answer from POST /v1/presence/hold or /v1/presence/release."""
+
+    schema: str
+    until_unix_ms: Optional[int]
+
+
 def validate_power_action(action: str) -> PowerActionKind:
     """Validate that a power action is in the closed set barged accepts."""
     if action not in _VALID_ACTIONS:
@@ -351,6 +368,36 @@ def encode_cancel_request() -> bytes:
     """Encode POST /v1/power/cancel JSON request bytes."""
     payload = {"schema": CANCEL_SCHEMA}
     return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+
+def encode_presence_hold(ttl_s: int, reason: str) -> bytes:
+    """Encode POST /v1/presence/hold bytes: exactly `{"ttl_s":N,"reason":"..."}`."""
+    if (
+        isinstance(ttl_s, bool)
+        or not isinstance(ttl_s, int)
+        or not (MIN_PRESENCE_TTL_S <= ttl_s <= MAX_PRESENCE_TTL_S)
+    ):
+        raise BargeError(
+            "usage",
+            f"presence hold must last {MIN_PRESENCE_TTL_S}-{MAX_PRESENCE_TTL_S} seconds, "
+            f"not {ttl_s!r}",
+        )
+    # barged rejects Unicode control characters (`char::is_control`, category Cc).
+    if len(reason.encode("utf-8")) > MAX_PRESENCE_REASON_BYTES or any(
+        unicodedata.category(ch) == "Cc" for ch in reason
+    ):
+        raise BargeError(
+            "usage",
+            f"presence reason must be at most {MAX_PRESENCE_REASON_BYTES} bytes "
+            "with no control characters",
+        )
+    payload = {"ttl_s": ttl_s, "reason": reason}
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def encode_presence_release() -> bytes:
+    """Encode POST /v1/presence/release bytes: an empty object."""
+    return b"{}"
 
 
 def encode_pair_request(client_name: str, public_key_hex: str) -> bytes:
@@ -657,6 +704,23 @@ def decode_client_revoked(body: bytes) -> ClientRevoked:
             _require_text(doc, "client_id", CLIENT_REVOKED_SCHEMA), "client id"
         ),
     )
+
+
+def decode_presence_result(body: bytes) -> PresenceResult:
+    """Decode a barge.presence-result/1 document; `until_unix_ms` is null after release."""
+    doc = _parse_json_object(body, "presence response")
+    _require_schema(doc, PRESENCE_RESULT_SCHEMA)
+    # No unknown-field rejection: see the module docstring.
+    if "until_unix_ms" not in doc:
+        raise BargeError(
+            "unknown_state", f"malformed {PRESENCE_RESULT_SCHEMA}: missing until_unix_ms"
+        )
+    until = doc["until_unix_ms"]
+    if until is not None and not _is_non_negative_int(until):
+        raise BargeError(
+            "unknown_state", f"malformed {PRESENCE_RESULT_SCHEMA}: invalid until_unix_ms"
+        )
+    return PresenceResult(schema=PRESENCE_RESULT_SCHEMA, until_unix_ms=until)
 
 
 def decode_error_message(body: bytes) -> str:

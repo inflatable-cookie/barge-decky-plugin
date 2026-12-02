@@ -46,6 +46,14 @@ const INITIAL_SNAPSHOT: MachineSnapshot = {
   this_pc: { available: false, port: 0, pending: [] },
   route: "lan",
   route_host: "",
+  presence: {
+    gaming: false,
+    streaming: false,
+    machine_id: "",
+    reason: "",
+    until_unix_ms: null,
+    error: null,
+  },
 };
 
 function Content() {

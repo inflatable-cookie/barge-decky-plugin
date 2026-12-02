@@ -26,6 +26,21 @@ and the Deck gets its own pairing key, stored owner-only (`0o600`) on the
 Deck. If discovery can't see the PC, add it by hand and paste a pairing key
 instead.
 
+## Holding the PC while you stream
+
+While the Deck streams from your PC, the plugin keeps a presence hold on the
+selected machine so Barge doesn't place builds on it. Every minute it looks
+for a running Steam Remote Play client (`streaming_client`) or Moonlight
+(`moonlight`) and, if it finds one, refreshes a three-minute hold. When the
+stream ends it releases the hold. It can't tell which PC a stream comes from,
+so any stream counts as one from the selected machine. Moonlight counts as
+streaming whenever it is open.
+
+The **Gaming on <machine>** toggle holds the machine without a stream. It
+switches off when the plugin restarts or when the Deck sleeps longer than the
+hold. Holding never wakes the PC: while it sleeps, the hold waits until it's
+awake.
+
 ## Install from a release
 
 1. Download `barge-decky-plugin-v<version>.zip` from the

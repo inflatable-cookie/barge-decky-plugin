@@ -5,6 +5,7 @@ import type {
   PairingSession,
   Phase,
   PowerActionKind,
+  PresenceView,
 } from "./types";
 
 /** The fields that decide a state label. Both a snapshot and a dropdown summary carry them. */
@@ -80,6 +81,21 @@ export function formatLogTime(atMs: number): string {
     minute: "2-digit",
     second: "2-digit",
   });
+}
+
+/** What the Gaming toggle says: the live hold on this machine, a retry, or what it does. */
+export function presenceLine(presence: PresenceView, machineId: string): string {
+  if (presence.until_unix_ms !== null && presence.machine_id === machineId) {
+    const until = new Date(presence.until_unix_ms).toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    return `Holding: ${presence.reason}, until ${until}`;
+  }
+  if ((presence.gaming || presence.streaming) && presence.error) {
+    return "Not holding; retrying every minute (see the error log)";
+  }
+  return "Keeps Barge builds off this PC while you play";
 }
 
 export function offerLabel(offer: Offer): string {

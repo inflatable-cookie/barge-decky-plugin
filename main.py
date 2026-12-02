@@ -86,6 +86,10 @@ class Plugin:
         """Return the in-memory error log, newest first."""
         return self.service.get_error_log()
 
+    async def set_gaming(self, on: bool) -> Dict[str, Any]:
+        """Hold the selected machine while on; release when off unless a stream is running."""
+        return await self.service.set_gaming(on)
+
     async def select_machine(self, machine_id: str) -> Dict[str, Any]:
         """Make a machine the one shown on the panel."""
         return await self.service.select_machine(machine_id)

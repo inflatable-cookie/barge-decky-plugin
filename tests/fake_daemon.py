@@ -1,4 +1,4 @@
-"""A loopback fake of `barged` for pairing, approval and client-management tests.
+"""A loopback fake of `barged` for pairing, approval, client-management and presence tests.
 
 It speaks the same documents and checks the same HMAC as the daemon
 (`crates/barged/src/server.rs`), but keeps state in memory and lets a test decide
@@ -54,6 +54,10 @@ class FakeBarged:
         self.requests: List[Tuple[str, str, Dict[str, str]]] = []
         self.power_requests: List[Tuple[str, str]] = []
         self.state_status: Optional[int] = None
+        # Signed presence requests as (path, body bytes, headers), and the live hold per client.
+        self.presence_requests: List[Tuple[str, bytes, Dict[str, str]]] = []
+        self.holds: Dict[str, Dict[str, Any]] = {}
+        self.presence_status: Optional[int] = None
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self._server.daemon_threads = True
         self._thread = threading.Thread(
@@ -180,6 +184,12 @@ class FakeBarged:
             if self.state_status is not None:
                 return self.state_status, self._error("internal", "state failed")
             return 200, self._state_document()
+        if path in ("/v1/presence/hold", "/v1/presence/release") and method == "POST":
+            self._authorize_lan(method, path, headers, body)
+            self.presence_requests.append((path, body, headers))
+            if self.presence_status is not None:
+                return self.presence_status, self._error("internal", "presence failed")
+            return 200, self._presence(path, headers, json.loads(body))
         if path == "/v1/clients" and method == "GET":
             self._authorize_lan(method, path, headers, body)
             return 200, {
@@ -248,6 +258,23 @@ class FakeBarged:
             }
         self.decide(request_id, "denied")
         return 200, {"schema": protocol.PAIR_DENIED_SCHEMA, "request_id": request_id}
+
+    def _presence(
+        self, path: str, headers: Dict[str, str], document: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        client_id = headers.get(auth.CLIENT_ID_HEADER, "legacy")
+        if path == "/v1/presence/release":
+            if document != {}:
+                raise _Refusal(400, "bad_request", "release takes an empty object")
+            self.holds.pop(client_id, None)
+            return {"schema": protocol.PRESENCE_RESULT_SCHEMA, "until_unix_ms": None}
+        if set(document) != {"ttl_s", "reason"}:
+            raise _Refusal(400, "bad_request", "unknown or missing field")
+        if not 30 <= document["ttl_s"] <= 900:
+            raise _Refusal(400, "bad_request", "ttl_s must be between 30 and 900")
+        until = _now_ms() + document["ttl_s"] * 1000
+        self.holds[client_id] = {"until_unix_ms": until, "reason": document["reason"]}
+        return {"schema": protocol.PRESENCE_RESULT_SCHEMA, "until_unix_ms": until}
 
     def _state_document(self) -> Dict[str, Any]:
         return {

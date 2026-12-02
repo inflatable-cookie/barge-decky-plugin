@@ -109,6 +109,20 @@ export interface ThisPcInfo {
   pending: PendingPairRequest[];
 }
 
+/** The presence hold this Deck keeps on a machine while streaming or gaming. */
+export interface PresenceView {
+  /** The Gaming toggle; it is not kept across plugin restarts. */
+  gaming: boolean;
+  /** A Remote Play or Moonlight process is running on the Deck. */
+  streaming: boolean;
+  /** The machine with a live hold, empty when there is none. */
+  machine_id: string;
+  reason: string;
+  until_unix_ms: number | null;
+  /** The last hold or release failure, cleared once one succeeds. */
+  error: string | null;
+}
+
 export interface MachineSnapshot {
   configured: boolean;
   paired: boolean;
@@ -136,6 +150,7 @@ export interface MachineSnapshot {
   route: RoutePath;
   /** Hostname or IP address for the active route. */
   route_host: string;
+  presence: PresenceView;
 }
 
 export interface SettingsResponse {

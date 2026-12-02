@@ -20,6 +20,8 @@ CANCEL_PATH = "/v1/power/cancel"
 PAIR_PATH = "/v1/pair"
 PAIR_PENDING_PATH = "/v1/pair/pending"
 CLIENTS_PATH = "/v1/clients"
+PRESENCE_HOLD_PATH = "/v1/presence/hold"
+PRESENCE_RELEASE_PATH = "/v1/presence/release"
 DEFAULT_TIMEOUT_S = 5.0
 LAN_CONNECT_TIMEOUT_S = 1.5
 _REFUSED_STATUSES = frozenset((400, 401, 403, 405, 409, 413))
@@ -162,7 +164,7 @@ class StdlibHttpTransport:
 
 
 class DaemonClient:
-    """Client for barged's state, power, pairing and client-management endpoints."""
+    """Client for barged's state, power, presence, pairing and client-management endpoints."""
 
     def __init__(
         self,
@@ -260,6 +262,29 @@ class DaemonClient:
         )
         self._check_status(response)
         return protocol.decode_cancel_result(response.body)
+
+    def presence_hold(self, ttl_s: int, reason: str) -> protocol.PresenceResult:
+        """POST /v1/presence/hold (signed): set or refresh this client's hold."""
+        body = protocol.encode_presence_hold(ttl_s, reason)
+        response = self._call(
+            "POST",
+            PRESENCE_HOLD_PATH,
+            body,
+            {"content-type": "application/json"},
+        )
+        self._check_status(response)
+        return protocol.decode_presence_result(response.body)
+
+    def presence_release(self) -> protocol.PresenceResult:
+        """POST /v1/presence/release (signed): drop this client's hold, if any."""
+        response = self._call(
+            "POST",
+            PRESENCE_RELEASE_PATH,
+            protocol.encode_presence_release(),
+            {"content-type": "application/json"},
+        )
+        self._check_status(response)
+        return protocol.decode_presence_result(response.body)
 
     def start_pair(self, client_name: str, public_key_hex: str) -> protocol.PairResponse:
         """POST /v1/pair (unauthenticated)."""
