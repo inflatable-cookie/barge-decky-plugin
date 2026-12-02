@@ -398,6 +398,7 @@ class BargeService:
             existing = doc.get(machine_id)
             if existing is None:
                 raise BargeError("usage", "that machine no longer exists")
+            await self._presence.release_machine(existing.id)  # while the key can still sign
             self._store.unpair(existing.id)
             self._store.save(doc.without(existing.id))
         except BargeError as exc:
@@ -446,6 +447,7 @@ class BargeService:
         """Remove a machine's stored LAN key and refresh state."""
         try:
             config = self._resolve(machine_id)
+            await self._presence.release_machine(config.id)  # while the key can still sign
             self._store.unpair(config.id)
             self._tracker(config.id).reset()
             self._bump(config.id)

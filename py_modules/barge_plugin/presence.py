@@ -88,7 +88,8 @@ class _Hold:
     machine_id: str
     name: str
     reason: str
-    until_unix_ms: int
+    until_unix_ms: int  # barged's expiry (the PC's clock), for display only
+    local_until_ms: int  # the same expiry on the Deck's clock, for "has it lapsed?" checks
 
 
 # Resolves a machine ID ("" for the selected machine) to a paired target, or None.
@@ -130,7 +131,7 @@ class PresenceKeeper:
     def view(self) -> Dict[str, Any]:
         """What the panel shows: the toggle, detection, and the live hold if any."""
         held = self._held
-        if held is not None and held.until_unix_ms <= self._clock_ms():
+        if held is not None and held.local_until_ms <= self._clock_ms():
             held = None
         return {
             "gaming": self._gaming,
@@ -147,7 +148,11 @@ class PresenceKeeper:
             self._task = loop.create_task(self._run())
 
     async def stop(self, release_timeout_s: float = UNLOAD_RELEASE_TIMEOUT_S) -> None:
-        """Stop the loop and release a live hold if barged answers quickly."""
+        """Stop the loop and release a live hold if barged answers quickly.
+
+        A hold request still in flight when the loop is cancelled can land after
+        this returns; barged then keeps it until its TTL (at most HOLD_TTL_S).
+        """
         if self._task is not None:
             self._task.cancel()
             try:
@@ -166,6 +171,23 @@ class PresenceKeeper:
         try:
             await asyncio.wait_for(release(), timeout=release_timeout_s)
         except asyncio.TimeoutError:
+            self._log_info("Left the presence hold to lapse: barged did not answer in time")
+
+    async def release_machine(self, machine_id: str, timeout_s: float = UNLOAD_RELEASE_TIMEOUT_S) -> None:
+        """Release a live hold on this machine now, before its key is removed. Best effort."""
+        if self._held is None or self._held.machine_id != machine_id:
+            return
+
+        async def release() -> None:
+            async with self._lock:
+                if self._held is not None and self._held.machine_id == machine_id:
+                    await self._release()
+                    self._held = None  # the key is about to go, so a retry could not be signed
+
+        try:
+            await asyncio.wait_for(release(), timeout=timeout_s)
+        except asyncio.TimeoutError:
+            self._held = None
             self._log_info("Left the presence hold to lapse: barged did not answer in time")
 
     async def tick(self) -> None:
@@ -219,7 +241,8 @@ class PresenceKeeper:
             self._fail(target.machine_id, target.name, exc)
             return
         previous = self._held
-        self._held = _Hold(target.machine_id, target.name, reason, until)
+        local_until = self._clock_ms() + HOLD_TTL_S * 1000
+        self._held = _Hold(target.machine_id, target.name, reason, until, local_until)
         self._last_error = None
         if previous is None or (previous.machine_id, previous.reason) != (target.machine_id, reason):
             self._log_info(f"Holding {target.name} ({reason})")
@@ -229,9 +252,10 @@ class PresenceKeeper:
         if held is None:
             return
         target = self._target_fn(held.machine_id)
-        if target is None or held.until_unix_ms <= self._clock_ms():
+        if target is None or held.local_until_ms <= self._clock_ms():
             # The machine was removed or unpaired, or the hold already lapsed.
             self._held = None
+            self._last_error = None  # so the next failure is logged afresh
             return
         try:
             await asyncio.to_thread(target.link.run, lambda client: client.presence_release())

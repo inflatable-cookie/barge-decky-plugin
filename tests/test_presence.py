@@ -244,6 +244,30 @@ def test_streaming_holds_refreshes_then_releases_once() -> None:
         asyncio.run(run())
 
 
+def test_a_deck_clock_ahead_of_the_pc_still_releases_when_streaming_stops() -> None:
+    # barged's expiry comes from the PC's clock; a Deck ten minutes ahead must not
+    # mistake a live hold for a lapsed one and skip the release.
+    with paired(FakeBarged()) as daemon:
+
+        async def run() -> None:
+            detect, recorder = Detector(), Recorder()
+            keeper = make_keeper(
+                {"pc": target_for("pc", daemon.port)},
+                detect,
+                recorder,
+                clock_ms=lambda: now_ms() + 600_000,
+            )
+            detect.running = "streaming_client"
+            await keeper.tick()
+            assert keeper.view()["machine_id"] == "pc"
+
+            detect.running = None
+            await keeper.tick()
+            assert paths(daemon) == [HOLD, RELEASE] and daemon.holds == {}
+
+        asyncio.run(run())
+
+
 def test_gaming_toggle_holds_and_off_releases_unless_streaming() -> None:
     with paired(FakeBarged()) as daemon:
 
@@ -408,7 +432,7 @@ def test_stop_gives_up_on_a_release_that_does_not_answer_in_time() -> None:
             recorder = Recorder()
             keeper = make_keeper({"pc": target_for("pc", port, timeout_s=1.0)}, Detector(), recorder)
             # Pretend a hold is live without asking the silent socket for one.
-            keeper._held = presence._Hold("pc", "PC", "gaming", now_ms() + 60_000)
+            keeper._held = presence._Hold("pc", "PC", "gaming", now_ms() + 60_000, now_ms() + 60_000)
             await keeper.stop(release_timeout_s=0.1)
             assert recorder.info == ["Left the presence hold to lapse: barged did not answer in time"]
 
@@ -486,3 +510,19 @@ def test_service_does_not_hold_an_unpaired_machine(tmp_path: Path) -> None:
             assert daemon.presence_requests == [] and svc.get_error_log()["entries"] == []
 
         asyncio.run(run())
+
+
+def test_service_removing_or_unpairing_a_held_machine_releases_first(tmp_path: Path) -> None:
+    for action in ("remove_machine", "unpair"):
+        with paired(FakeBarged()) as daemon:
+
+            async def run() -> None:
+                svc = make_service(tmp_path / action, daemon.port, Detector())
+                await svc.set_gaming(True)
+                assert daemon.holds != {}
+
+                res = await getattr(svc, action)("pc")
+                assert res["ok"] is True
+                assert paths(daemon) == [HOLD, RELEASE] and daemon.holds == {}
+
+            asyncio.run(run())
