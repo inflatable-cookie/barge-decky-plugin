@@ -10,6 +10,7 @@ wires together:
 - `mdns` browses `_barged._tcp`; `discovery` matches answers to machines.
 - `pair_flow` runs this Deck's pairing request and saves the approved machine.
 - `local_approval` finds this PC's own barged on loopback and decides requests.
+- `presence` keeps a presence hold on the selected machine while the Deck streams.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ import asyncio
 from dataclasses import replace
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
-from . import discovery, local_approval, mdns, pair_flow, protocol, wol
+from . import discovery, local_approval, mdns, pair_flow, presence, protocol, wol
 from .config import (
     ConfigStore,
     MachineConfig,
@@ -54,6 +55,7 @@ class BargeService:
         emit_fn: Optional[EmitFn] = None,
         logger: Optional[Any] = None,
         error_log: Optional[ErrorLog] = None,
+        detect_streaming: Callable[[], Optional[str]] = presence.detect_streaming,
     ) -> None:
         self._store = store
         self._transport = transport
@@ -86,21 +88,30 @@ class BargeService:
         self._poll_task: Optional[asyncio.Task[None]] = None
         self._discover_task: Optional[asyncio.Task[None]] = None
         self._stopped = False
+        self._presence = presence.PresenceKeeper(
+            self._presence_target,
+            on_error=self._record_presence_error,
+            on_change=self._emit_snapshot,
+            log_info=self._log_info,
+            detect=detect_streaming,
+        )
 
     def start(self, loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
-        """Start the polling loop and one startup browse of the LAN."""
+        """Start the polling loop, the presence hold loop and one startup browse of the LAN."""
         if self._poll_task is not None and not self._poll_task.done():
             return
         self._stopped = False
         target_loop = loop if loop is not None else asyncio.get_running_loop()
         self._poll_task = target_loop.create_task(self._poll_loop())
+        self._presence.start(target_loop)
         # The panel approves this PC's pair requests, so learn its advertised
         # port even when Settings has never been opened.
         self._discover_task = target_loop.create_task(self._startup_discovery())
 
     async def stop(self) -> None:
-        """Stop the background polling loop and startup browse cleanly."""
+        """Stop the background loops cleanly, releasing a live presence hold if it can."""
         self._stopped = True
+        await self._presence.stop()
         self._wake_poller.set()
         for task_name in ("_discover_task", "_poll_task"):
             task = getattr(self, task_name)
@@ -246,6 +257,13 @@ class BargeService:
     async def deny_pair(self, request_id: str) -> Dict[str, Any]:
         """Deny a pending request on this PC's own barged."""
         return await self._decide_pair(request_id, approve=False)
+
+    async def set_gaming(self, on: bool) -> Dict[str, Any]:
+        """Turn the Gaming toggle on (hold the selected machine) or off (release unless streaming)."""
+        await self._presence.set_gaming(bool(on))
+        snap = self.snapshot()
+        await self._emit_state(snap)
+        return {"ok": True, "state": snap}
 
     async def select_machine(self, machine_id: str) -> Dict[str, Any]:
         """Remember which machine the panel shows."""
@@ -729,6 +747,7 @@ class BargeService:
         snap["this_pc"] = self._local_approvals.view()
         snap["route"] = route
         snap["route_host"] = route_host
+        snap["presence"] = self._presence.view()
         return snap
 
     def _discovered_view(self, doc: MachinesDocument) -> List[Dict[str, Any]]:
@@ -850,6 +869,18 @@ class BargeService:
         self._last_store_error = exc.message
         self._add_error("", "", exc.kind, exc.message)
 
+    def _presence_target(self, machine_id: str) -> Optional[presence.HoldTarget]:
+        """A paired machine to hold ("" for the selected one), or None when there is none."""
+        try:
+            config = self._resolve(machine_id)
+            key = self._require_credentials(config)
+        except BargeError:
+            return None  # nothing to hold; settings errors are logged by polling
+        return presence.HoldTarget(config.id, config.name, self._build_link(config, key))
+
+    def _record_presence_error(self, machine_id: str, name: str, exc: BargeError) -> None:
+        self._add_error(machine_id, name, exc.kind, exc.message)
+
     def _record_action_error(self, config: MachineConfig, exc: BargeError) -> None:
         self._add_error(config.id, config.name, exc.kind, exc.message)
 
@@ -887,6 +918,9 @@ class BargeService:
                 )
             except asyncio.TimeoutError:
                 pass
+
+    async def _emit_snapshot(self) -> None:
+        await self._emit_state(self.snapshot())
 
     async def _emit_state(self, snapshot: Dict[str, Any]) -> None:
         if self._emit_fn is not None:

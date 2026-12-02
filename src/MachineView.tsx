@@ -9,6 +9,7 @@ import {
   PanelSectionRow,
   ProgressBar,
   showModal,
+  ToggleField,
 } from "@decky/ui";
 import { Fragment, useState } from "react";
 import {
@@ -28,6 +29,7 @@ import {
   refreshState,
   selectMachine,
   sendPower,
+  setGaming,
   wakeMachine,
 } from "./api";
 import { ErrorLogModal } from "./ErrorLogModal";
@@ -39,6 +41,7 @@ import {
   machineOptionLabel,
   needsConfirmation,
   offerLabel,
+  presenceLine,
 } from "./model";
 import type {
   ActionResponse,
@@ -397,6 +400,19 @@ export function MachineView({
             </ButtonItem>
           </PanelSectionRow>
         ))}
+
+        {snapshot.paired && (
+          <PanelSectionRow>
+            <ToggleField
+              label={`Gaming on ${snapshot.machine.name || snapshot.machine.host}`}
+              description={presenceLine(snapshot.presence, machineId)}
+              checked={snapshot.presence.gaming}
+              disabled={busy}
+              bottomSeparator="none"
+              onChange={(on) => void runAction("Gaming", () => setGaming(on))}
+            />
+          </PanelSectionRow>
+        )}
       </PanelSection>
 
       {bottomRow}

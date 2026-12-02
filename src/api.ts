@@ -56,6 +56,9 @@ export const sendPower = callable<
 >("power");
 export const cancelPower = callable<[machine_id: string], ActionResponse>("cancel");
 
+/** Hold the selected machine while on; off releases it unless a stream is running. */
+export const setGaming = callable<[on: boolean], ActionResponse>("set_gaming");
+
 /** Browse the LAN for barged and return the machines found so far. */
 export const discoverMachines = callable<[], DiscoveryResponse>("discover_machines");
 

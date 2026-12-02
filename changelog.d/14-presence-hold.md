@@ -1,0 +1,4 @@
+- Keep a presence hold on the selected machine while the Deck streams from it, so Barge doesn't place builds there. The backend checks every minute for Steam Remote Play (`streaming_client`) or Moonlight (`moonlight`) in `/proc`, refreshes a three-minute hold (`POST /v1/presence/hold`, reason `streaming`) while one runs, and releases it once (`POST /v1/presence/release`) when it stops. Requests are LAN HMAC-signed like the other actions.
+- Add a "Gaming on <machine>" toggle to the panel that holds the machine (reason `gaming`) whatever the detection says. It isn't kept across plugin restarts and turns itself off if the Deck sleeps past the hold. The toggle's line shows the live hold, such as "Holding: streaming, until 22:10".
+- A failing hold or release goes to the error log once, not every minute, and is retried on the next check. Unloading the plugin releases a live hold if `barged` answers within two seconds.
+- Bump the version to 0.5.0.
