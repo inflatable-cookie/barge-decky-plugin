@@ -670,6 +670,11 @@ def test_clients_are_listed_and_revoked_with_the_machines_key(tmp_path: Path) ->
             assert revoked["revoked_is_this_deck"] is True
             assert revoked["clients"] == []
             assert fake.clients == {}
+            assert client_id not in fake.client_keys
+            assert [
+                method for method, path, _headers in fake.requests
+                if path == "/v1/clients" and method == "GET"
+            ] == ["GET"]
 
             unpaired = await svc.get_clients("missing-machine")
             assert unpaired["ok"] is False

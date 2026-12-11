@@ -258,11 +258,21 @@ class BargeService:
         except BargeError as exc:
             return {"ok": False, "error": exc.message, "clients": []}
         self._log_info(f"Revoked client {revoked.client_id} on {config.name}")
+        revoked_is_this_deck = client_id == config.client_id
+        if revoked_is_this_deck:
+            # barged removes the caller's key as part of this request, so a
+            # follow-up clients() call with the same credentials cannot work.
+            return {
+                "ok": True,
+                "error": None,
+                "revoked_is_this_deck": True,
+                "clients": [],
+            }
         refreshed = await self.get_clients(config.id)
         return {
             "ok": refreshed["ok"],
             "error": refreshed.get("error"),
-            "revoked_is_this_deck": client_id == config.client_id,
+            "revoked_is_this_deck": False,
             "clients": refreshed["clients"],
         }
 

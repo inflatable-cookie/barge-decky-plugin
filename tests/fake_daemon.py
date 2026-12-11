@@ -332,6 +332,7 @@ class FakeBarged:
             if client_id not in self.clients:
                 return 404, self._error("not_found", "client is not paired")
             del self.clients[client_id]
+            self.client_keys.pop(client_id, None)
             return 200, {"schema": protocol.CLIENT_REVOKED_SCHEMA, "client_id": client_id}
         return 404, self._error("not_found", f"{path} is not an endpoint")
 
