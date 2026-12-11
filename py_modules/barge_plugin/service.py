@@ -49,6 +49,7 @@ class BargeService:
         *,
         transport: Optional[HttpTransport] = None,
         local_transport: Optional[HttpTransport] = None,
+        socket_transport_factory: Optional[local_approval.SocketTransportFactory] = None,
         sender: Optional[wol.DatagramSender] = None,
         browser: Optional[mdns.MdnsBrowser] = None,
         browse_timeout_s: float = mdns.DEFAULT_BROWSE_TIMEOUT_S,
@@ -80,7 +81,11 @@ class BargeService:
         self._pair_flow = pair_flow.PairFlow(
             store, transport, on_paired=self._machine_paired
         )
-        self._local_approvals = local_approval.LocalApprovals(store, local_transport)
+        self._local_approvals = local_approval.LocalApprovals(
+            store,
+            local_transport,
+            socket_transport_factory=socket_transport_factory,
+        )
         self._last_store_error: Optional[str] = None
         self._discover_lock = asyncio.Lock()
         self._poll_lock = asyncio.Lock()

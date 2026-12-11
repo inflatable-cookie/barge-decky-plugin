@@ -44,6 +44,7 @@ PAIR_APPROVED_SCHEMA = "barge.pair-approved/1"
 PAIR_DENIED_SCHEMA = "barge.pair-denied/1"
 CLIENTS_SCHEMA = "barge.clients/1"
 CLIENT_REVOKED_SCHEMA = "barge.client-revoked/1"
+CONTROL_SOCKET_SCHEMA = "barge.control-socket/1"
 PRESENCE_RESULT_SCHEMA = "barge.presence-result/1"
 DAEMON_ERROR_SCHEMA = "barge.daemon-error/1"
 
@@ -322,6 +323,14 @@ class ClientRevoked:
 
     schema: str
     client_id: str
+
+
+@dataclass(frozen=True)
+class ControlSocketLocation:
+    """Answer to GET /v1/control-socket: where this daemon's control socket lives."""
+
+    schema: str
+    socket: str
 
 
 @dataclass(frozen=True)
@@ -704,6 +713,31 @@ def decode_client_revoked(body: bytes) -> ClientRevoked:
             _require_text(doc, "client_id", CLIENT_REVOKED_SCHEMA), "client id"
         ),
     )
+
+
+def decode_control_socket_location(body: bytes) -> ControlSocketLocation:
+    """Decode and validate a barge.control-socket/1 document.
+
+    barged only configures an absolute socket path (its default joins one onto
+    its state directory), so a relative or control-character path is malformed
+    here rather than something to resolve against this process's directory.
+    """
+    doc = _parse_json_object(body, "control socket response")
+    _require_schema(doc, CONTROL_SOCKET_SCHEMA)
+    _reject_unknown_fields(
+        doc,
+        frozenset(("schema", "socket")),
+        CONTROL_SOCKET_SCHEMA,
+    )
+    socket = _require_text(doc, "socket", CONTROL_SOCKET_SCHEMA, max_len=512)
+    if not socket.startswith("/") or any(
+        unicodedata.category(ch) == "Cc" for ch in socket
+    ):
+        raise BargeError(
+            "unknown_state",
+            f"malformed {CONTROL_SOCKET_SCHEMA}: socket must be an absolute path",
+        )
+    return ControlSocketLocation(schema=CONTROL_SOCKET_SCHEMA, socket=socket)
 
 
 def decode_presence_result(body: bytes) -> PresenceResult:
