@@ -4,12 +4,25 @@ It speaks the same documents and checks the same HMAC as the daemon
 (`crates/barged/src/server.rs`), but keeps state in memory and lets a test decide
 a pending request instead of waiting for an operator. Tests drive it from the
 main thread; no sleeps are needed to order it.
+
+With `control_socket=True` it is a current daemon: unsigned pairing decisions
+over TCP are refused 401 (loopback included), `GET /v1/control-socket`
+answers loopback callers with the socket path, and that Unix socket serves
+only pending/approve/deny under the browser guard (`Origin` refused, `Host`
+must be localhost). The default is a legacy daemon: no control-socket route,
+unsigned loopback approvals accepted.
 """
 
 from __future__ import annotations
 
+import http.server
 import json
+import os
 import secrets
+import shutil
+import socket
+import socketserver
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,6 +34,42 @@ from barge_plugin.errors import BargeError
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
+
+
+class _UnixHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    """HTTP server over a Unix-domain socket path instead of a TCP address."""
+
+    address_family = socket.AF_UNIX
+    daemon_threads = True
+
+    def server_bind(self) -> None:
+        self.socket.bind(self.server_address)
+        self.server_name = "localhost"
+        self.server_port = 0
+
+
+def _short_socket_dir() -> str:
+    """A short-lived socket directory under `/tmp`.
+
+    AF_UNIX paths are capped near 104 bytes, which a pytest `tmp_path` under
+    a long scratch root easily exceeds; the directory is removed on close.
+    """
+    try:
+        return tempfile.mkdtemp(prefix="barged-", dir="/tmp")
+    except OSError:
+        return tempfile.mkdtemp(prefix="barged-")
+
+
+def _is_pair_route(path: str) -> bool:
+    if path == "/v1/pair/pending":
+        return True
+    parts = path.split("/")
+    return (
+        len(parts) == 5
+        and parts[:3] == ["", "v1", "pair"]
+        and bool(parts[3])
+        and parts[4] in ("approve", "deny")
+    )
 
 
 class _Refusal(Exception):
@@ -43,15 +92,18 @@ class FakeBarged:
         name: str = "PC",
         mac: str = "00:11:22:33:44:ff",
         broadcast: str = "192.0.2.255",
+        control_socket: bool = False,
     ) -> None:
         self.machine_id = machine_id
         self.name = name
         self.mac = mac
         self.broadcast = broadcast
+        self.control_socket_enabled = control_socket
         self.pending: Dict[str, Dict[str, Any]] = {}
         self.clients: Dict[str, Dict[str, Any]] = {}
         self.client_keys: Dict[str, bytes] = {}
         self.requests: List[Tuple[str, str, Dict[str, str]]] = []
+        self.socket_requests: List[Tuple[str, str, Dict[str, str]]] = []
         self.power_requests: List[Tuple[str, str]] = []
         self.state_status: Optional[int] = None
         # Signed presence requests as (path, body bytes, headers), and the live hold per client.
@@ -60,12 +112,30 @@ class FakeBarged:
         self.presence_status: Optional[int] = None
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self._server.daemon_threads = True
+        self._server.fake_surface = "tcp"  # type: ignore[attr-defined]
         self._thread = threading.Thread(
             target=lambda: self._server.serve_forever(poll_interval=0.01), daemon=True
         )
+        self._socket_server: Optional[_UnixHTTPServer] = None
+        self._socket_thread: Optional[threading.Thread] = None
+        self._socket_dir: Optional[str] = None
+        self._socket_path: Optional[str] = None
+        if control_socket:
+            self._socket_dir = _short_socket_dir()
+            self._socket_path = os.path.join(self._socket_dir, "control.sock")
+            self._socket_server = _UnixHTTPServer(self._socket_path, self._handler())
+            self._socket_server.fake_surface = "unix"  # type: ignore[attr-defined]
+            os.chmod(self._socket_path, 0o600)
+            socket_server = self._socket_server
+            self._socket_thread = threading.Thread(
+                target=lambda: socket_server.serve_forever(poll_interval=0.01),
+                daemon=True,
+            )
 
     def __enter__(self) -> FakeBarged:
         self._thread.start()
+        if self._socket_thread is not None:
+            self._socket_thread.start()
         return self
 
     def __exit__(self, *_exc: object) -> None:
@@ -75,10 +145,22 @@ class FakeBarged:
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(timeout=5)
+        if self._socket_server is not None:
+            self._socket_server.shutdown()
+            self._socket_server.server_close()
+        if self._socket_thread is not None:
+            self._socket_thread.join(timeout=5)
+        if self._socket_dir is not None:
+            shutil.rmtree(self._socket_dir, ignore_errors=True)
+            self._socket_dir = None
 
     @property
     def port(self) -> int:
         return int(self._server.server_address[1])
+
+    @property
+    def socket_path(self) -> Optional[str]:
+        return self._socket_path
 
     def decide(self, request_id: str, status: str, client_id: str = "") -> None:
         """Force a pending request's outcome (`approved`, `denied`, `expired`)."""
@@ -113,6 +195,10 @@ class FakeBarged:
             def log_message(self, *_args: object) -> None:
                 pass
 
+            def address_string(self) -> str:
+                addr = self.client_address
+                return addr[0] if isinstance(addr, tuple) and addr else "localhost"
+
             def do_GET(self) -> None:
                 fake._route(self, "GET")
 
@@ -129,9 +215,15 @@ class FakeBarged:
         length = int(handler.headers.get("content-length") or 0)
         body = handler.rfile.read(length) if length else b""
         headers = {key.lower(): value for key, value in handler.headers.items()}
-        self.requests.append((method, path, headers))
+        surface = getattr(handler.server, "fake_surface", "tcp")
+        record = self.socket_requests if surface == "unix" else self.requests
+        record.append((method, path, headers))
         try:
-            status, payload = self._answer(method, path, headers, body)
+            if surface == "unix" or self.control_socket_enabled:
+                self._refuse_browser(headers)
+            if surface == "unix" and not _is_pair_route(path):
+                raise _Refusal(404, "not_found", f"{path} is not served on the control socket")
+            status, payload = self._answer(method, path, headers, body, surface)
         except _Refusal as exc:
             status, payload = exc.status, self._error(exc.code, exc.message)
         except BargeError as exc:
@@ -150,11 +242,19 @@ class FakeBarged:
         path: str,
         headers: Dict[str, str],
         body: bytes,
+        surface: str = "tcp",
     ) -> Tuple[int, Dict[str, Any]]:
+        if path == "/v1/control-socket" and method == "GET":
+            if surface == "tcp" and self.control_socket_enabled and self._socket_path:
+                return 200, {
+                    "schema": protocol.CONTROL_SOCKET_SCHEMA,
+                    "socket": self._socket_path,
+                }
+            return 404, self._error("not_found", "/v1/control-socket is not an endpoint")
         if path == "/v1/pair" and method == "POST":
             return self._start_pair(body)
         if path == "/v1/pair/pending" and method == "GET":
-            self._authorize_or_localhost(method, path, headers, body)
+            self._authorize_or_localhost(method, path, headers, body, surface)
             return 200, {
                 "schema": protocol.PAIR_PENDING_SCHEMA,
                 "requests": [
@@ -172,10 +272,10 @@ class FakeBarged:
         if path.startswith("/v1/pair/"):
             rest = path[len("/v1/pair/") :]
             if rest.endswith("/approve") and method == "POST":
-                self._authorize_or_localhost(method, path, headers, body)
+                self._authorize_or_localhost(method, path, headers, body, surface)
                 return self._decide(rest[: -len("/approve")], approve=True)
             if rest.endswith("/deny") and method == "POST":
-                self._authorize_or_localhost(method, path, headers, body)
+                self._authorize_or_localhost(method, path, headers, body, surface)
                 return self._decide(rest[: -len("/deny")], approve=False)
             if method == "GET":
                 return self._pair_status(rest)
@@ -286,15 +386,39 @@ class FakeBarged:
             "broadcast": self.broadcast,
         }
 
+    @staticmethod
+    def _refuse_browser(headers: Dict[str, str]) -> None:
+        """The daemon's browser guard: no `Origin`, and `Host` must be its own."""
+        if "origin" in headers:
+            raise _Refusal(403, "not_authorized", "browser requests are not accepted")
+        host = headers.get("host", "")
+        if host.startswith("["):
+            name = host.split("]", 1)[0].lstrip("[")
+        else:
+            name = host.split(":", 1)[0]
+        if name.lower() not in ("localhost", "127.0.0.1", "::1"):
+            raise _Refusal(
+                403,
+                "not_authorized",
+                f"Host {host!r} is not one of this machine's names or addresses",
+            )
+
     def _authorize_or_localhost(
         self,
         method: str,
         path: str,
         headers: Dict[str, str],
         body: bytes,
+        surface: str = "tcp",
     ) -> None:
         if auth.SIGNATURE_HEADER not in headers:
-            return  # the daemon trusts an unsigned loopback caller for approvals
+            if surface == "tcp" and self.control_socket_enabled:
+                raise _Refusal(
+                    401,
+                    "unauthorized",
+                    "pairing decisions need a paired client or the control socket",
+                )
+            return  # legacy loopback, or the peer-checked control socket
         self._authorize_lan(method, path, headers, body)
 
     def _authorize_lan(

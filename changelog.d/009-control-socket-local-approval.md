@@ -1,0 +1,2 @@
+- Approve pairings on this PC through `barged`'s control socket. A current daemon refuses unsigned pairing decisions over TCP, even from loopback, so the plugin now asks `GET /v1/control-socket` on its loopback candidates and sends pending, approve and deny over that Unix socket with no auth headers, `Host: localhost` and no `Origin`. Against an older daemon with no control-socket route, unsigned loopback approval works as before.
+- Bump the version to 0.6.0.
