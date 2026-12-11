@@ -68,6 +68,10 @@ export const startPairing = callable<
   PairingResponse
 >("start_pairing");
 
+export const startSavedPairing = callable<[machine_id: string], PairingResponse>(
+  "start_saved_pairing",
+);
+
 /** Poll the waiting pairing request; the machine is saved once approved. */
 export const pairingStatus = callable<[], PairingResponse>("pairing_status");
 export const cancelPairing = callable<[], PairingResponse>("cancel_pairing");

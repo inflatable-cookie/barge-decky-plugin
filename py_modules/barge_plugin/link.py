@@ -10,6 +10,7 @@ last answered is remembered on the machine and tried first next time.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from threading import Event
 from typing import Callable, Generic, List, Optional, Sequence, Tuple, TypeVar
 
 from .config import MachineConfig, RoutePath
@@ -52,6 +53,7 @@ class MachineLink:
         key: bytes,
         *,
         transport: Optional[HttpTransport] = None,
+        response_signing: Optional[Event] = None,
     ) -> MachineLink:
         """Build the candidate routes for a paired machine.
 
@@ -59,6 +61,7 @@ class MachineLink:
         then tailnet IP. All routes sign with the same client credentials.
         """
         client_id = config.client_id or None
+        signing = response_signing if response_signing is not None else Event()
         routes: List[Tuple[RoutePath, DaemonClient]] = []
         if config.host:
             routes.append(
@@ -71,6 +74,8 @@ class MachineLink:
                         client_id=client_id,
                         transport=transport,
                         connect_timeout_s=LAN_CONNECT_TIMEOUT_S,
+                        daemon_pin=config.daemon_pin,
+                        response_signing=signing,
                     ),
                 )
             )
@@ -87,6 +92,8 @@ class MachineLink:
                             key=key,
                             client_id=client_id,
                             transport=transport,
+                            daemon_pin=config.daemon_pin,
+                            response_signing=signing,
                         ),
                     )
                 )

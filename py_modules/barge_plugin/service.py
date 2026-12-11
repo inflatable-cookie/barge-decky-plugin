@@ -16,7 +16,9 @@ wires together:
 from __future__ import annotations
 
 import asyncio
+from collections import defaultdict
 from dataclasses import replace
+from threading import Event
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from . import discovery, local_approval, mdns, pair_flow, presence, protocol, wol
@@ -32,11 +34,11 @@ from .error_log import ErrorEntry, ErrorLog
 from .errors import BargeError
 from .link import MachineLink
 from .state import FAST_POLL_MS, IDLE_POLL_MS, LastAction, MachineTracker, now_ms
-from .transport import DaemonClient, HttpTransport, StdlibHttpTransport
+from .transport import DEFAULT_TIMEOUT_S, DaemonClient, HttpTransport, StdlibHttpTransport
 
 EmitFn = Callable[[str, Any], Awaitable[None]]
 
-NOT_PAIRED_MESSAGE = "Not paired — paste or import your LAN key in Settings."
+NOT_PAIRED_MESSAGE = "Not paired. Re-pair or add a LAN key in Settings."
 UNREACHABLE = "unreachable"
 
 
@@ -72,6 +74,7 @@ class BargeService:
         self._logger = logger
         self._trackers: Dict[str, MachineTracker] = {}
         self._epochs: Dict[str, int] = {}
+        self._response_signing: Dict[str, Event] = defaultdict(Event)
         self._errors = error_log if error_log is not None else ErrorLog()
         # Last poll failure per machine ("" for settings-file errors), so a machine that
         # stays unreachable logs once rather than every poll.
@@ -176,13 +179,22 @@ class BargeService:
         client_name: str = "",
     ) -> Dict[str, Any]:
         """Add a discovered machine and open a pairing request with it."""
+        return await self._start_pairing(discovered_id, client_name, saved=False)
+
+    async def start_saved_pairing(self, machine_id: str) -> Dict[str, Any]:
+        """Open a v2 pairing request at an unpaired saved machine's LAN address."""
+        return await self._start_pairing(machine_id, "", saved=True)
+
+    async def _start_pairing(
+        self, target_id: str, client_name: str, *, saved: bool,
+    ) -> Dict[str, Any]:
         try:
-            found = self._find_discovered(discovered_id)
-            view = await self._pair_flow.start(found, client_name)
+            target = self._resolve(target_id) if saved else self._find_discovered(target_id)
+            view = await self._pair_flow.start(target, client_name)
         except BargeError as exc:
             return {"ok": False, "error": exc.message, "state": self.snapshot()}
 
-        self._log_info(f"Started pairing with {found.name}; waiting for approval")
+        self._log_info(f"Started pairing with {target.name}; waiting for approval")
         snap = self.snapshot()
         await self._emit_state(snap)
         return {"ok": True, "pairing": view, "state": snap}
@@ -199,9 +211,8 @@ class BargeService:
         snap = self.snapshot()
         await self._emit_state(snap)
         # A transient poll miss keeps the request open; report it without ending it.
-        ok = not (update.status == "waiting" and update.error)
         return {
-            "ok": ok,
+            "ok": not update.error,
             "error": update.error or None,
             "pairing": self._pair_flow.view(),
             "state": snap,
@@ -336,6 +347,7 @@ class BargeService:
                 tailscale_name=existing.tailscale_name if existing is not None else "",
                 tailscale_ip=existing.tailscale_ip if existing is not None else "",
                 last_path=None if host_changed else (existing.last_path if existing is not None else None),
+                daemon_pin=existing.daemon_pin if existing is not None else None,
             )
             self._ensure_unique_name(doc, validated)
             is_new = existing is None
@@ -415,6 +427,7 @@ class BargeService:
             }
         self._bump(existing.id)
         self._trackers.pop(existing.id, None)
+        self._response_signing.pop(existing.id, None)
         self._last_poll_error.pop(existing.id, None)
         self._log_info(f"Removed machine {existing.name}")
         self._wake_poller.set()
@@ -598,6 +611,7 @@ class BargeService:
             return
 
         if epoch == self._epoch_of(config.id):
+            self._learn_from_state(config, daemon_state, reached.path)
             self._tracker(config.id).apply_poll_ok(
                 started_at_ms,
                 daemon_state,
@@ -605,7 +619,6 @@ class BargeService:
                 route_host=reached.host,
             )
             self._last_poll_error.pop(config.id, None)
-            self._learn_from_state(config, daemon_state, reached.path)
 
     async def _decide_pair(self, request_id: str, *, approve: bool) -> Dict[str, Any]:
         try:
@@ -637,27 +650,63 @@ class BargeService:
         """Update configured machines whose daemon reappeared at a new address."""
         try:
             doc = self._store.load()
-            self._discovered = await discovery.resolve_macs(doc, found, self._store, self._transport)
+            self._discovered = await discovery.resolve_macs(
+                doc, found, self._store, self._transport, self._response_signing,
+            )
             # Polling and settings edits can finish while the state requests are in flight.
             doc = self._store.load()
         except BargeError as exc:
             self._discovered = found
             self._record_store_error(exc)
             return
-        updated, moved = discovery.sync_addresses(doc, self._discovered)
-        if not moved:
+        await asyncio.gather(*(
+            self._follow_discovered_route(machine, advertisement)
+            for machine, advertisement in discovery.route_candidates(doc, self._discovered)
+        ))
+
+    async def _follow_discovered_route(
+        self, config: MachineConfig, found: mdns.DiscoveredMachine,
+    ) -> None:
+        """Prove that the same daemon serves the advertised LAN endpoint."""
+        epoch = self._epoch_of(config.id)
+        try:
+            key = self._store.read_key(config.id)
+            if key is None:
+                return
+            candidate = replace(config, host=found.address, daemon_port=found.port)
+            client = self._build_client(candidate, key, timeout_s=1.0, require_response_mac=True)
+            state = await asyncio.to_thread(client.state)
+        except BargeError as exc:
+            # An unreachable advertisement is normal, including while a PC is asleep.
+            if exc.kind != UNREACHABLE:
+                self._record_poll_failure(config, exc)
+            return
+        if (
+            not state.authenticated
+            or state.machine_id != found.id
+            or not state.confirms_lan_endpoint(found.address, found.port)
+            or epoch != self._epoch_of(config.id)
+        ):
             return
         try:
-            self._store.save(updated)
+            doc = self._store.load()
+            current = doc.get(config.id)
+            if (
+                current is None
+                or (current.host, current.daemon_port) != (config.host, config.daemon_port)
+                or current.daemon_machine_id != state.machine_id
+                or self._store.read_key(config.id) != key
+            ):
+                return
+            updated = self._with_state_details(current, state, "lan")
+            updated = replace(updated, host=found.address, daemon_port=found.port)
+            self._store.save(doc.upsert(updated, select=False))
         except BargeError as exc:
             self._record_store_error(exc)
             return
-        for machine_id in moved:
-            machine = updated.get(machine_id)
-            self._tracker(machine_id).reset()
-            self._bump(machine_id)
-            if machine is not None:
-                self._log_info(f"{machine.name} is now at {machine.host}:{machine.daemon_port}")
+        self._tracker(config.id).reset()
+        self._bump(config.id)
+        self._log_info(f"{updated.name} is now at {updated.host}:{updated.daemon_port}")
 
     def _learn_from_state(
         self,
@@ -665,7 +714,26 @@ class BargeService:
         state: protocol.DaemonState,
         route_path: RoutePath,
     ) -> None:
-        """Fill identity, Wake-on-LAN, tailnet addresses, and last route from a successful poll."""
+        """Save learned details if the machine still has the configuration polled."""
+        try:
+            doc = self._store.load()
+            if doc.get(config.id) == config:
+                updated = self._with_state_details(config, state, route_path)
+                if updated != config:
+                    self._store.save(doc.upsert(updated, select=False))
+        except BargeError as exc:
+            self._record_store_error(exc)
+
+    @staticmethod
+    def _with_state_details(
+        config: MachineConfig, state: protocol.DaemonState, route_path: RoutePath,
+    ) -> MachineConfig:
+        pin = config.daemon_pin
+        if state.authenticated:
+            if pin is None:
+                pin = protocol.DaemonPin.from_state(state, pinned_tofu=True)
+            else:
+                pin.check(state)
         # Older settings use the generic broadcast address when no subnet was set.
         broadcast = config.broadcast
         if broadcast == wol.DEFAULT_BROADCAST and state.broadcast:
@@ -676,7 +744,7 @@ class BargeService:
         tailscale_ip = safe_optional_host(
             state.tailscale_ip, "tailscale ip", config.tailscale_ip
         )
-        updated = replace(
+        return replace(
             config,
             daemon_machine_id=config.daemon_machine_id or state.machine_id,
             mac=config.mac or state.mac or "",
@@ -684,15 +752,8 @@ class BargeService:
             tailscale_name=tailscale_name,
             tailscale_ip=tailscale_ip,
             last_path=route_path,
+            daemon_pin=pin,
         )
-        if updated == config:
-            return
-        try:
-            doc = self._store.load()
-            if doc.get(config.id) == config:
-                self._store.save(doc.upsert(updated, select=False))
-        except BargeError as exc:
-            self._record_store_error(exc)
 
     def _remember_path(self, machine_id: str, route_path: RoutePath) -> None:
         """Persist the route that answered when it differs from the stored one."""
@@ -839,20 +900,30 @@ class BargeService:
             raise BargeError("refused", "machine is not paired; add the LAN key in Settings")
         return key
 
-    def _build_client(self, config: MachineConfig, key: bytes) -> DaemonClient:
+    def _build_client(
+        self, config: MachineConfig, key: bytes, *, timeout_s: float = DEFAULT_TIMEOUT_S,
+        require_response_mac: bool = False,
+    ) -> DaemonClient:
         return DaemonClient.for_lan(
             host=config.host,
             port=config.daemon_port,
             key=key,
             client_id=config.client_id or None,
             transport=self._transport,
+            timeout_s=timeout_s,
+            daemon_pin=config.daemon_pin,
+            response_signing=self._response_signing[config.id],
+            require_response_mac=require_response_mac,
         )
 
     def _require_client(self, config: MachineConfig) -> DaemonClient:
         return self._build_client(config, self._require_credentials(config))
 
     def _build_link(self, config: MachineConfig, key: bytes) -> MachineLink:
-        return MachineLink.for_machine(config, key, transport=self._transport)
+        return MachineLink.for_machine(
+            config, key, transport=self._transport,
+            response_signing=self._response_signing[config.id],
+        )
 
     def _require_link(self, config: MachineConfig) -> MachineLink:
         return self._build_link(config, self._require_credentials(config))

@@ -64,6 +64,20 @@ def test_verify_binds_all_fields_and_rejects_bad_hex() -> None:
     assert not auth.verify_request(key, case["method"], case["path"], case["timestamp"], case["nonce"], body, sig.upper())
 
 
+def test_response_mac_matches_wire_vector() -> None:
+    request = VECTORS["hmac_cases"][0]
+    mac = auth.ResponseMac(bytes.fromhex(request["key_hex"]), request["signature"])
+    body = b'{"error":"busy"}'
+    # OpenSSL HMAC-SHA256 of the response bytes specified by barge-machine.
+    tag = "107378d3e21108bf2862397103cc00d0f67c20b803a0ab4eb2ec526f4c964622"
+    assert mac.sign(409, "json/15", body) == tag
+    assert mac.verify(409, "json/15", body, tag)
+    assert not mac.verify(200, "json/15", body, tag)
+    assert not mac.verify(409, "json", body, tag)
+    assert not mac.verify(409, "json/15", body + b"\n", tag)
+    assert not mac.verify(409, "json/15", body, tag.upper())
+
+
 def test_decode_key_validation() -> None:
     valid_hex = "ab" * 32
     assert auth.decode_key(f"  {valid_hex}\n") == bytes.fromhex(valid_hex)

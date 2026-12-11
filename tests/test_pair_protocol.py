@@ -128,6 +128,17 @@ def test_pair_request_encoding_matches_the_daemon_document() -> None:
         protocol.encode_pair_request("Steam Deck", CLIENT_KEY.upper())
 
 
+def test_pairing_v2_writes_the_rust_wire_documents() -> None:
+    assert protocol.encode_pair_commit("Café", CLIENT_KEY) == (
+        f'{{"schema":"barge.pair-request/2","client_name":"Café","commitment":"{CLIENT_KEY}"}}'
+    ).encode("utf-8")
+    assert protocol.encode_pair_reveal(CLIENT_KEY) == (
+        f'{{"schema":"barge.pair-reveal/2","public_key":"{CLIENT_KEY}"}}'
+    ).encode("utf-8")
+    with pytest.raises(BargeError, match="1-64 bytes"):
+        protocol.encode_pair_commit("é" * 33, CLIENT_KEY)
+
+
 def test_pair_response_and_status_decode() -> None:
     response = protocol.decode_pair_response(
         document(

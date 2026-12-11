@@ -1,22 +1,9 @@
 """Barge daemon protocol schemas, document types, and strict codecs.
 
 Matches `crates/barge-machine/src/protocol.rs`. Pairing and client-management
-documents are encoded and decoded exactly as `barged` sends them; every decoder
-rejects unknown fields and a non-matching schema rather than guessing.
-
-Two deliberate exceptions, both on the state document only. The state decoder
-also reads the pre-discovery `barge.machine-state/1` shape, so a machine paired
-with an older daemon keeps working without the machine ID, MAC and broadcast
-fields. And since installing a plugin update on the Deck is awkward, the state
-decoder carries the additive `tailscale_name` / `tailscale_ip` tailnet fields and
-ignores any other unknown top-level field on a machine-state document, so a
-newer daemon cannot break state reads. A wrong schema name or version, a missing
-required field, or a wrong type still fails. Writes always use the current
-documents.
-
-The presence result is read the same additive way: the hold refresh runs
-unattended in the background, so an extra field from a newer daemon must not
-silently stop it holding.
+codecs validate the schema and document fields. State, presence results and
+run events accept additive fields. The state decoder also reads the
+pre-discovery `barge.machine-state/1` schema for older daemons.
 """
 
 from __future__ import annotations
@@ -24,9 +11,10 @@ from __future__ import annotations
 import json
 import unicodedata
 from dataclasses import dataclass
-from typing import Any, Dict, List, Literal, Optional
+from ipaddress import IPv6Address, ip_address
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
-from . import wol
+from . import auth, wol
 from .errors import BargeError
 
 STATE_SCHEMA = "barge.machine-state/2"
@@ -37,6 +25,9 @@ CANCEL_SCHEMA = "barge.power-cancel/1"
 CANCEL_RESULT_SCHEMA = "barge.power-cancel-result/1"
 PAIR_REQUEST_SCHEMA = "barge.pair-request/1"
 PAIR_RESPONSE_SCHEMA = "barge.pair-response/1"
+PAIR_COMMIT_SCHEMA = "barge.pair-request/2"
+PAIR_COMMIT_RESPONSE_SCHEMA = "barge.pair-response/2"
+PAIR_REVEAL_SCHEMA = "barge.pair-reveal/2"
 PAIR_STATUS_SCHEMA = "barge.pair-status/1"
 PAIR_PENDING_SCHEMA = "barge.pair-pending/1"
 PAIR_DECISION_SCHEMA = "barge.pair-decision/1"
@@ -47,6 +38,8 @@ CLIENT_REVOKED_SCHEMA = "barge.client-revoked/1"
 CONTROL_SOCKET_SCHEMA = "barge.control-socket/1"
 PRESENCE_RESULT_SCHEMA = "barge.presence-result/1"
 DAEMON_ERROR_SCHEMA = "barge.daemon-error/1"
+RUN_STREAM_EVENT_SCHEMA = "barge.run-stream-event/1"
+RUN_KEEPALIVE_HEADER = "x-barge-run-keepalive"
 
 DEFAULT_DAEMON_PORT = 9777
 DEFAULT_POWER_DELAY_S = 15
@@ -225,6 +218,48 @@ class DaemonState:
     broadcast: Optional[str] = None
     tailscale_name: Optional[str] = None
     tailscale_ip: Optional[str] = None
+    sealing_public_key: Optional[str] = None
+    lan_endpoint: Optional[Tuple[str, int]] = None
+    authenticated: bool = False
+
+    def confirms_lan_endpoint(self, address: str, port: int) -> bool:
+        return self.lan_endpoint == (_canonical_ip(address), port)
+
+
+@dataclass(frozen=True)
+class DaemonPin:
+    """Public daemon identity learned from a MAC-verified state response."""
+
+    machine_id: str
+    sealing_public_key: str
+    pinned_tofu: bool
+
+    def __post_init__(self) -> None:
+        if not is_machine_id(self.machine_id):
+            raise BargeError("refused", "authenticated daemon did not report a valid machine ID")
+        if (
+            not isinstance(self.sealing_public_key, str)
+            or auth.decode_lowercase_hex(self.sealing_public_key, 32) is None
+        ):
+            raise BargeError("refused", "authenticated daemon did not report a valid sealing key")
+        if not isinstance(self.pinned_tofu, bool):
+            raise BargeError("unknown_state", "pinned_tofu must be a boolean")
+
+    @classmethod
+    def from_state(cls, state: DaemonState, *, pinned_tofu: bool) -> DaemonPin:
+        if not state.authenticated:
+            raise BargeError("refused", "daemon state is unsigned")
+        return cls(state.machine_id, state.sealing_public_key or "", pinned_tofu)
+
+    def check(self, state: DaemonState) -> None:
+        if state.machine_id != self.machine_id:
+            raise BargeError("refused", "daemon machine ID differs from its stored pin")
+        if state.sealing_public_key != self.sealing_public_key:
+            raise BargeError(
+                "refused",
+                "daemon sealing key differs from its stored pin. "
+                "Verify the PC, then unpair and re-pair in Settings",
+            )
 
 
 @dataclass(frozen=True)
@@ -409,20 +444,59 @@ def encode_presence_release() -> bytes:
     return b"{}"
 
 
-def encode_pair_request(client_name: str, public_key_hex: str) -> bytes:
-    """Encode POST /v1/pair JSON request bytes."""
+def _encode_pair_start(schema: str, client_name: str, field: str, value: str) -> bytes:
     name = client_name.strip()
-    if not name or len(name) > 128:
-        raise BargeError("usage", "client name must be 1-128 characters")
-    key = public_key_hex.strip()
-    if len(key) != 64 or any(ch not in "0123456789abcdef" for ch in key):
+    try:
+        name_bytes = name.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise BargeError("usage", "client name must be valid UTF-8") from exc
+    if not 1 <= len(name_bytes) <= 64 or any(unicodedata.category(ch) == "Cc" for ch in name):
+        raise BargeError("usage", "client name must be 1-64 bytes of printable text")
+    value = value.strip()
+    if auth.decode_lowercase_hex(value, 32) is None:
+        raise BargeError("usage", f"{field} must be 64 lowercase hexadecimal characters")
+    payload = {"schema": schema, "client_name": name, field: value}
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def encode_pair_request(client_name: str, public_key_hex: str) -> bytes:
+    """Encode legacy POST /v1/pair."""
+    return _encode_pair_start(PAIR_REQUEST_SCHEMA, client_name, "public_key", public_key_hex)
+
+
+def encode_pair_commit(client_name: str, commitment: str) -> bytes:
+    """Encode v2 POST /v1/pair, containing only the commitment."""
+    return _encode_pair_start(PAIR_COMMIT_SCHEMA, client_name, "commitment", commitment)
+
+
+def encode_pair_reveal(public_key_hex: str) -> bytes:
+    """Encode POST /v1/pair/<id>/reveal."""
+    if auth.decode_lowercase_hex(public_key_hex, 32) is None:
         raise BargeError("usage", "public_key must be 64 lowercase hexadecimal characters")
-    payload = {
-        "schema": PAIR_REQUEST_SCHEMA,
-        "client_name": name,
-        "public_key": key,
-    }
+    payload = {"schema": PAIR_REVEAL_SCHEMA, "public_key": public_key_hex}
     return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+
+def is_legacy_pair_refusal(status: int, body: bytes) -> bool:
+    """Recognize barged's v1-only schema refusal to a well-formed v2 commit."""
+    if status != 400:
+        return False
+    try:
+        doc = _parse_json_object(body, "pair response")
+    except BargeError:
+        return False
+    message = doc.get("message")
+    if (
+        doc.get("schema") != DAEMON_ERROR_SCHEMA
+        or doc.get("error") != "bad_request"
+        or not isinstance(message, str)
+    ):
+        return False
+    # Old barged deserializes the v1 document before checking its schema.
+    return message.startswith(
+        "the request body is not a valid document: unknown field `commitment`, "
+        "expected one of `schema`, `client_name`, `public_key` at line "
+    ) or message == f'expected schema {PAIR_REQUEST_SCHEMA}, not "{PAIR_COMMIT_SCHEMA}"'
 
 
 def encode_pair_decision() -> bytes:
@@ -430,14 +504,34 @@ def encode_pair_decision() -> bytes:
     return json.dumps({"schema": PAIR_DECISION_SCHEMA}, separators=(",", ":")).encode("utf-8")
 
 
-def decode_state(body: bytes) -> DaemonState:
-    """Decode `barge.machine-state/2` (or the pre-discovery `/1` shape).
+def _canonical_ip(address: str) -> str:
+    ip = ip_address(address)
+    if isinstance(ip, IPv6Address) and ip.ipv4_mapped is not None:
+        return str(ip.ipv4_mapped)
+    return str(ip)
 
-    The tailnet fields (`tailscale_name`, `tailscale_ip`) are carried when
-    present; any other unknown top-level field is ignored so additive daemon
-    fields never break state reads. The Deck stays LAN-only: callers must not
-    use the tailnet addresses for transport.
-    """
+
+def _optional_lan_endpoint(doc: Dict[str, Any], schema: str) -> Optional[Tuple[str, int]]:
+    value = _optional_text(doc, "lan_endpoint", schema)
+    if value is None:
+        return None
+    address, separator, port = value.rpartition(":")
+    try:
+        if not separator or not port.isascii() or not port.isdecimal():
+            raise ValueError
+        if address.startswith("[") and address.endswith("]") and ":" in address:
+            address = address[1:-1]
+        elif ":" in address:
+            raise ValueError
+        if not 0 <= int(port) <= 65535:
+            raise ValueError
+        return _canonical_ip(address), int(port)
+    except ValueError as exc:
+        raise BargeError("unknown_state", f"malformed {schema}: invalid lan_endpoint") from exc
+
+
+def decode_state(body: bytes) -> DaemonState:
+    """Decode state, including the optional endpoint and daemon sealing key."""
     doc = _parse_json_object(body, "state response")
     schema = _require_schema_in(doc, _SUPPORTED_STATE_SCHEMAS, "state response")
     # No unknown-field rejection here: see the module docstring.
@@ -482,7 +576,37 @@ def decode_state(body: bytes) -> DaemonState:
         broadcast=_optional_broadcast(doc, "broadcast", schema) if on_v2 else None,
         tailscale_name=_optional_text(doc, "tailscale_name", schema) if on_v2 else None,
         tailscale_ip=_optional_text(doc, "tailscale_ip", schema) if on_v2 else None,
+        sealing_public_key=_optional_text(doc, "sealing_public_key", schema) if on_v2 else None,
+        lan_endpoint=_optional_lan_endpoint(doc, schema) if on_v2 else None,
     )
+
+
+def decode_run_stream_event(
+    line: bytes, status: int, next_seq: int, mac: Optional[auth.ResponseMac],
+) -> Dict[str, Any]:
+    """Authenticate the original NDJSON bytes and check stream ordering."""
+    message = "missing or invalid daemon response authentication on run stream"
+    if mac is not None:
+        if not line.endswith(b'"}\n'):
+            raise BargeError("unknown_state", message)
+        payload, separator, tag = line[:-3].rpartition(b',"response_mac":"')
+        body = payload + b"}"
+        if not separator or not tag.isascii() or not mac.verify(
+            status, "run-event", body, tag.decode("ascii")
+        ):
+            raise BargeError("unknown_state", message)
+    else:
+        body = line
+    doc = _parse_json_object(body, "run stream event")
+    _require_schema(doc, RUN_STREAM_EVENT_SCHEMA)
+    seq = doc.get("seq")
+    if "response_mac" in doc or not _is_non_negative_int(seq) or seq != next_seq:
+        raise BargeError("unknown_state", message)
+    event = _require_object(doc, "event", RUN_STREAM_EVENT_SCHEMA)
+    _require_text(event, "kind", RUN_STREAM_EVENT_SCHEMA)
+    if not _is_non_negative_int(doc.get("timestamp_unix_ms")):
+        raise BargeError("unknown_state", "run stream event has an invalid timestamp")
+    return doc
 
 
 def decode_power_result(body: bytes) -> PowerResult:
@@ -522,36 +646,32 @@ def decode_cancel_result(body: bytes) -> CancelResult:
     return CancelResult(schema=CANCEL_RESULT_SCHEMA, cancelled=cancelled)
 
 
-def decode_pair_response(body: bytes) -> PairResponse:
-    """Decode and validate a barge.pair-response/1 document."""
+def decode_pair_response(body: bytes, schema: str = PAIR_RESPONSE_SCHEMA) -> PairResponse:
+    """Decode the response for the requested pairing version."""
     doc = _parse_json_object(body, "pair response")
-    _require_schema(doc, PAIR_RESPONSE_SCHEMA)
+    _require_schema(doc, schema)
     _reject_unknown_fields(
         doc,
         frozenset(("schema", "request_id", "public_key", "expires_at_unix_ms")),
-        PAIR_RESPONSE_SCHEMA,
+        schema,
     )
     request_id = validate_path_segment(
-        _require_text(doc, "request_id", PAIR_RESPONSE_SCHEMA), "request_id"
+        _require_text(doc, "request_id", schema), "request_id"
     )
     public_key = doc.get("public_key")
-    if (
-        not isinstance(public_key, str)
-        or len(public_key) != 64
-        or any(ch not in "0123456789abcdef" for ch in public_key)
-    ):
+    if not isinstance(public_key, str) or auth.decode_lowercase_hex(public_key, 32) is None:
         raise BargeError(
             "unknown_state",
-            f"malformed {PAIR_RESPONSE_SCHEMA}: public_key must be 64 lowercase hex characters",
+            f"malformed {schema}: public_key must be 64 lowercase hex characters",
         )
     expires_at = doc.get("expires_at_unix_ms")
     if not _is_non_negative_int(expires_at):
         raise BargeError(
             "unknown_state",
-            f"malformed {PAIR_RESPONSE_SCHEMA}: invalid expires_at_unix_ms",
+            f"malformed {schema}: invalid expires_at_unix_ms",
         )
     return PairResponse(
-        schema=PAIR_RESPONSE_SCHEMA,
+        schema=schema,
         request_id=request_id,
         public_key=public_key,
         expires_at_unix_ms=expires_at,

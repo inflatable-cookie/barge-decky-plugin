@@ -51,7 +51,7 @@ def found(
 
 
 @pytest.mark.parametrize("strongest", ["hostname", "address", "mac", "id"])
-def test_matching_and_sync_use_the_same_priority(strongest: str) -> None:
+def test_matching_priority_and_route_candidate_requires_daemon_id(strongest: str) -> None:
     candidates = {
         "hostname": machine("hostname", host="PC.Local."),
         "address": machine("address", host="192.0.2.50"),
@@ -65,22 +65,13 @@ def test_matching_and_sync_use_the_same_priority(strongest: str) -> None:
     )
 
     assert discovery.match_machine(doc, advertisement) == candidates[strongest]
-    updated, moved = discovery.sync_addresses(doc, [advertisement])
-
-    assert moved == [strongest]
-    matched = updated.get(strongest)
-    assert matched is not None
-    assert (matched.host, matched.daemon_port) == (advertisement.address, advertisement.port)
-    assert matched.daemon_machine_id == candidates[strongest].daemon_machine_id
-    assert tuple(m for m in updated.machines if m.id != strongest) == machines[:-1]
-    assert updated.selected_id == "hostname"
+    expected = [(candidates["id"], advertisement)] if strongest == "id" else []
+    assert discovery.route_candidates(doc, [advertisement]) == expected
 
 
-def test_sync_leaves_an_unchanged_document_alone() -> None:
+def test_unchanged_endpoint_is_not_a_route_candidate() -> None:
     doc = MachinesDocument(machines=(machine("pc", daemon_machine_id=MACHINE_A),))
-    same, moved = discovery.sync_addresses(doc, [found(MACHINE_A)])
-    assert moved == []
-    assert same is doc
+    assert discovery.route_candidates(doc, [found(MACHINE_A)]) == []
 
 
 def test_conflicting_id_rules_out_weaker_matches() -> None:
@@ -89,21 +80,16 @@ def test_conflicting_id_rules_out_weaker_matches() -> None:
     advertisement = found(MACHINE_B, mac=MATCHING_MAC, port=9788)
 
     assert discovery.match_machine(doc, advertisement) is None
-    assert discovery.sync_addresses(doc, [advertisement]) == (doc, [])
+    assert discovery.route_candidates(doc, [advertisement]) == []
 
 
-def test_sync_uses_strongest_advertisement_and_leaves_ambiguous_matches_alone() -> None:
-    doc = MachinesDocument(machines=(machine("pc", mac=MATCHING_MAC),))
-    by_address = found(MACHINE_A, port=9788)
-    by_mac = found(MACHINE_B, address="192.0.2.50", mac=MATCHING_MAC)
-
-    for advertisements in ([by_address, by_mac], [by_mac, by_address]):
-        updated, moved = discovery.sync_addresses(doc, advertisements)
-        assert moved == ["pc"]
-        assert updated.machines[0].host == by_mac.address
-
-    other_mac_match = found(MACHINE_A, address="192.0.2.51", mac=MATCHING_MAC)
-    assert discovery.sync_addresses(doc, [by_mac, other_mac_match]) == (doc, [])
+def test_conflicting_advertisements_do_not_form_a_route_candidate() -> None:
+    saved = machine("pc", daemon_machine_id=MACHINE_A)
+    doc = MachinesDocument(machines=(saved,))
+    first = found(MACHINE_A, port=9788)
+    second = found(MACHINE_A, address="192.0.2.51")
+    assert discovery.route_candidates(doc, [first, first]) == [(saved, first)]
+    assert discovery.route_candidates(doc, [first, second]) == []
 
 
 def test_unique_display_name_makes_a_daemon_name_acceptable() -> None:

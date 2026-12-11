@@ -72,6 +72,18 @@ def test_derived_key_and_code_match_barge_vector() -> None:
     assert from_client.code == CODE
 
 
+def test_v2_commitment_key_and_code_match_barge_vector() -> None:
+    client = pairing.PairingKeyPair.from_secret_hex(CLIENT_SECRET)
+    daemon = pairing.PairingKeyPair.from_secret_hex(DAEMON_SECRET)
+    assert pairing.pairing_commitment(client.public_key) == (
+        "3aea9664b1e19c32e2b34574162cbbdaa2b0c5bc5e280bf55bf627acd9e04563"
+    )
+    derived = client.derive_v2(daemon.public_key, "client")
+    assert derived == daemon.derive_v2(client.public_key, "daemon")
+    assert derived.key.hex() == "a405a97d11abae39d350ef5611bf08e9b9607f5ec4725cb8f16712852b87bc70"
+    assert derived.code == "249111"
+
+
 def test_code_is_six_zero_padded_digits() -> None:
     # The code is a pure function of the two public keys; these two produce a
     # value below 100000, so the padding is exercised.
