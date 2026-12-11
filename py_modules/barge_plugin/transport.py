@@ -9,8 +9,10 @@ from __future__ import annotations
 import http.client
 import socket
 import time
-from dataclasses import dataclass
-from typing import Callable, Dict, Optional, Protocol
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from threading import Event
+from typing import Any, Callable, Dict, Iterator, Optional, Protocol
 
 from . import auth, protocol
 from .errors import BargeError, ErrorKind
@@ -36,6 +38,8 @@ class HttpResponse:
 
     status: int
     body: bytes
+    signature: Optional[str] = None
+    keepalive: bool = False
 
 
 class HttpTransport(Protocol):
@@ -60,12 +64,18 @@ class AuthStrategy(Protocol):
     def headers(self, method: str, path: str, body: bytes) -> Dict[str, str]:
         """Return request headers needed to authorize this call."""
 
+    def response_mac(self, headers: Dict[str, str]) -> Optional[auth.ResponseMac]:
+        """Bind response authentication to this request, when signed."""
+
 
 class NoopAuth:
     """Unauthenticated/network-identity auth (Tailscale, or localhost approval)."""
 
     def headers(self, method: str, path: str, body: bytes) -> Dict[str, str]:
         return {}
+
+    def response_mac(self, headers: Dict[str, str]) -> None:
+        return None
 
 
 class LanHmacAuth:
@@ -104,6 +114,9 @@ class LanHmacAuth:
             headers[auth.CLIENT_ID_HEADER] = self._client_id
         return headers
 
+    def response_mac(self, headers: Dict[str, str]) -> auth.ResponseMac:
+        return auth.ResponseMac(self._key, headers[auth.SIGNATURE_HEADER])
+
 
 def _close_quietly(conn: Optional[http.client.HTTPConnection]) -> None:
     if conn is not None:
@@ -111,6 +124,31 @@ def _close_quietly(conn: Optional[http.client.HTTPConnection]) -> None:
             conn.close()
         except OSError:
             pass
+
+
+def _send(
+    conn: http.client.HTTPConnection,
+    method: str,
+    path: str,
+    headers: Dict[str, str],
+    body: bytes,
+    timeout_s: float,
+) -> http.client.HTTPResponse:
+    if conn.sock is not None:
+        conn.sock.settimeout(timeout_s)
+    conn.timeout = timeout_s
+    req_headers = {"Connection": "close", **headers}
+    conn.request(method, path, body=body if body else None, headers=req_headers)
+    return conn.getresponse()
+
+
+def _read_json_response(resp: http.client.HTTPResponse) -> HttpResponse:
+    return HttpResponse(
+        status=resp.status,
+        body=resp.read(),
+        signature=resp.getheader(auth.RESPONSE_SIGNATURE_HEADER),
+        keepalive=resp.getheader(protocol.RUN_KEEPALIVE_HEADER) == "15",
+    )
 
 
 def _exchange(
@@ -124,13 +162,8 @@ def _exchange(
 ) -> HttpResponse:
     """Send one request over an already-connected connection and read the answer."""
     try:
-        if conn.sock is not None:
-            conn.sock.settimeout(timeout_s)
-        conn.timeout = timeout_s
-        req_headers = {"Connection": "close", **headers}
-        conn.request(method, path, body=body if body else None, headers=req_headers)
-        resp = conn.getresponse()
-        return HttpResponse(status=resp.status, body=resp.read())
+        with _send(conn, method, path, headers, body, timeout_s) as resp:
+            return _read_json_response(resp)
     except (OSError, http.client.HTTPException, TimeoutError) as exc:
         raise BargeError(
             "unreachable",
@@ -155,6 +188,24 @@ class StdlibHttpTransport:
         timeout_s: float,
         connect_timeout_s: Optional[float] = None,
     ) -> HttpResponse:
+        with self.open_response(
+            method, host, port, path, headers, body, timeout_s, connect_timeout_s
+        ) as response:
+            return _read_json_response(response)
+
+    @contextmanager
+    def open_response(
+        self,
+        method: str,
+        host: str,
+        port: int,
+        path: str,
+        headers: Dict[str, str],
+        body: bytes,
+        timeout_s: float,
+        connect_timeout_s: Optional[float] = None,
+    ) -> Iterator[http.client.HTTPResponse]:
+        """Keep the connection open while the caller reads the response."""
         base_label = self._format_base(host, port)
         connect_timeout = connect_timeout_s if connect_timeout_s is not None else timeout_s
         conn: Optional[http.client.HTTPConnection] = None
@@ -170,7 +221,12 @@ class StdlibHttpTransport:
             ) from exc
 
         try:
-            return _exchange(conn, method, path, headers, body, timeout_s, base_label)
+            with _send(conn, method, path, headers, body, timeout_s) as response:
+                yield response
+        except (OSError, http.client.HTTPException, TimeoutError) as exc:
+            raise BargeError(
+                "unreachable", f"barged at {base_label} is unreachable: {exc}", not_sent=False
+            ) from exc
         finally:
             _close_quietly(conn)
 
@@ -275,6 +331,9 @@ class DaemonClient:
         timeout_s: float = DEFAULT_TIMEOUT_S,
         connect_timeout_s: Optional[float] = None,
         base_label: Optional[str] = None,
+        daemon_pin: Optional[protocol.DaemonPin] = None,
+        response_signing: Optional[Event] = None,
+        require_response_mac: bool = False,
     ) -> None:
         self._host = host
         self._port = port
@@ -285,6 +344,9 @@ class DaemonClient:
         self._timeout_s = timeout_s
         self._connect_timeout_s = connect_timeout_s
         self._base_label = base_label
+        self._daemon_pin = daemon_pin
+        self._response_signing = response_signing if response_signing is not None else Event()
+        self._require_response_mac = require_response_mac or daemon_pin is not None
 
     @classmethod
     def for_lan(
@@ -296,6 +358,10 @@ class DaemonClient:
         transport: Optional[HttpTransport] = None,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         connect_timeout_s: Optional[float] = None,
+        *,
+        daemon_pin: Optional[protocol.DaemonPin] = None,
+        response_signing: Optional[Event] = None,
+        require_response_mac: bool = False,
     ) -> DaemonClient:
         """Build a LAN-authenticated client for one paired client key."""
         return cls(
@@ -305,6 +371,9 @@ class DaemonClient:
             transport=transport,
             timeout_s=timeout_s,
             connect_timeout_s=connect_timeout_s,
+            daemon_pin=daemon_pin,
+            response_signing=response_signing,
+            require_response_mac=require_response_mac,
         )
 
     @classmethod
@@ -364,7 +433,15 @@ class DaemonClient:
         """GET /v1/state."""
         response = self._call("GET", STATE_PATH, b"", {})
         self._check_status(response)
-        return protocol.decode_state(response.body)
+        state = protocol.decode_state(response.body)
+        if response.signature is not None:
+            state = replace(state, authenticated=True)
+            if self._daemon_pin is not None:
+                self._daemon_pin.check(state)
+            else:
+                # Check that the authenticated response can establish a pin.
+                protocol.DaemonPin.from_state(state, pinned_tofu=True)
+        return state
 
     def power(self, action: protocol.PowerActionKind, delay_s: int) -> protocol.PowerResult:
         """POST /v1/power."""
@@ -420,12 +497,38 @@ class DaemonClient:
         self._check_status(response)
         return protocol.decode_pair_response(response.body)
 
+    def commit_pair(self, client_name: str, commitment: str) -> Optional[protocol.PairResponse]:
+        """Start v2, returning None only for barged's explicit v1-only refusal."""
+        body = protocol.encode_pair_commit(client_name, commitment)
+        response = self._call("POST", PAIR_PATH, body, {"content-type": "application/json"})
+        if protocol.is_legacy_pair_refusal(response.status, response.body):
+            return None
+        self._check_status(response)
+        return protocol.decode_pair_response(response.body, protocol.PAIR_COMMIT_RESPONSE_SCHEMA)
+
+    def reveal_pair(self, request_id: str, public_key: str) -> protocol.PairStatusResponse:
+        """Reveal the committed client key."""
+        protocol.validate_path_segment(request_id, "request_id")
+        response = self._call(
+            "POST", f"{PAIR_PATH}/{request_id}/reveal",
+            protocol.encode_pair_reveal(public_key), {"content-type": "application/json"},
+        )
+        return self._checked_pair_status(request_id, response)
+
     def pair_status(self, request_id: str) -> protocol.PairStatusResponse:
         """GET /v1/pair/<request_id> (unauthenticated)."""
         protocol.validate_path_segment(request_id, "request_id")
         response = self._call("GET", f"{PAIR_PATH}/{request_id}", b"", {})
+        return self._checked_pair_status(request_id, response)
+
+    def _checked_pair_status(
+        self, request_id: str, response: HttpResponse,
+    ) -> protocol.PairStatusResponse:
         self._check_status(response)
-        return protocol.decode_pair_status(response.body)
+        status = protocol.decode_pair_status(response.body)
+        if status.request_id != request_id:
+            raise BargeError("refused", "barged answered with a different pairing request ID")
+        return status
 
     def control_socket_location(self) -> protocol.ControlSocketLocation:
         """GET /v1/control-socket (unauthenticated; loopback callers only)."""
@@ -476,6 +579,34 @@ class DaemonClient:
         self._check_status(response)
         return protocol.decode_client_revoked(response.body)
 
+    def run_stream(self, run_id: str, on_event: Callable[[Dict[str, Any]], bool]) -> None:
+        """Read a run stream, verifying each event before delivering it."""
+        protocol.validate_path_segment(run_id, "run id")
+        path = f"/v1/runs/{run_id}/stream"
+        headers = self._auth.headers("GET", path, b"")
+        mac = self._auth.response_mac(headers)
+        open_response = getattr(self._transport, "open_response", None)
+        if open_response is None:
+            raise BargeError("usage", "this HTTP transport cannot read streams")
+        with open_response(
+            "GET", self._host, self._port, path, headers, b"",
+            self._timeout_s, self._connect_timeout_s,
+        ) as response:
+            if not 200 <= response.status < 300:
+                failure = _read_json_response(response)
+                self._verify_json_response(failure, mac)
+                self._check_status(failure)
+            signature = response.getheader(auth.RESPONSE_SIGNATURE_HEADER)
+            self._verify_response(mac, response.status, "run-stream", b"", signature)
+            stream_mac = mac if signature is not None else None
+            for seq, line in enumerate(response, start=1):
+                event = protocol.decode_run_stream_event(
+                    line, response.status, seq, stream_mac
+                )
+                if on_event(event) or event["event"]["kind"] == "finished":
+                    return
+            raise BargeError("unreachable", "barged run stream ended before Finished")
+
     def _call(
         self,
         method: str,
@@ -484,6 +615,14 @@ class DaemonClient:
         extra_headers: Dict[str, str],
     ) -> HttpResponse:
         headers = {**extra_headers, **self._auth.headers(method, path, body)}
+        mac = self._auth.response_mac(headers)
+        response = self._request(method, path, headers, body)
+        self._verify_json_response(response, mac)
+        return response
+
+    def _request(
+        self, method: str, path: str, headers: Dict[str, str], body: bytes,
+    ) -> HttpResponse:
         if (
             self._connect_timeout_s is not None
             and getattr(self._transport, "supports_connect_timeout", False)
@@ -511,6 +650,26 @@ class DaemonClient:
             headers=headers,
             body=body,
             timeout_s=effective_timeout,
+        )
+
+    def _verify_json_response(
+        self, response: HttpResponse, mac: Optional[auth.ResponseMac],
+    ) -> None:
+        kind = "json/15" if response.keepalive else "json"
+        self._verify_response(mac, response.status, kind, response.body, response.signature)
+
+    def _verify_response(
+        self, mac: Optional[auth.ResponseMac], status: int, kind: str, body: bytes,
+        signature: Optional[str],
+    ) -> None:
+        if signature is None:
+            if mac is None or not (self._require_response_mac or self._response_signing.is_set()):
+                return
+        elif mac is not None and mac.verify(status, kind, body, signature):
+            self._response_signing.set()
+            return
+        raise BargeError(
+            "unknown_state", f"missing or invalid daemon response authentication from {self.base_url}"
         )
 
     def _check_status(self, response: HttpResponse) -> None:

@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from ipaddress import ip_address
-from typing import Dict, List, Optional, Sequence, Tuple
+from threading import Event
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import mdns
 from .config import ConfigStore, MachineConfig, MachinesDocument, machine_id_from_name, validate_name
@@ -20,9 +21,10 @@ async def resolve_macs(
     found_list: Sequence[mdns.DiscoveredMachine],
     store: ConfigStore,
     transport: Optional[HttpTransport],
+    response_signing: Mapping[str, Event],
 ) -> List[mdns.DiscoveredMachine]:
-    """Get MACs from state when a saved machine still lacks its daemon ID."""
-    credentials: List[Tuple[MachineConfig, bytes]] = []
+    """Get MACs for display matching when a saved machine still lacks its daemon ID."""
+    credentials: List[Tuple[MachineConfig, bytes, Event]] = []
     known_ids = {machine.daemon_machine_id for machine in doc.machines}
     for machine in doc.machines:
         if machine.daemon_machine_id or not machine.mac:
@@ -32,7 +34,7 @@ async def resolve_macs(
         except BargeError:
             continue  # Normal polling reports settings and key errors.
         if key is not None:
-            credentials.append((machine, key))
+            credentials.append((machine, key, response_signing[machine.id]))
     if not credentials:
         return list(found_list)
 
@@ -46,12 +48,12 @@ async def resolve_macs(
 
 def _resolve_mac(
     found: mdns.DiscoveredMachine,
-    credentials: Sequence[Tuple[MachineConfig, bytes]],
+    credentials: Sequence[Tuple[MachineConfig, bytes, Event]],
     transport: Optional[HttpTransport],
 ) -> mdns.DiscoveredMachine:
     # mDNS does not advertise a MAC. If the state request fails, matching can
     # still use the address and hostname.
-    for machine, key in credentials:
+    for machine, key, signing in credentials:
         client = DaemonClient.for_lan(
             found.address,
             found.port,
@@ -59,6 +61,7 @@ def _resolve_mac(
             client_id=machine.client_id or None,
             transport=transport,
             timeout_s=_DISCOVERY_STATE_TIMEOUT_S,
+            response_signing=signing,
         )
         try:
             state = client.state()
@@ -113,32 +116,22 @@ def _local_hostname(hostname: str) -> str:
     return hostname.rstrip(".").lower().removesuffix(".local")
 
 
-def sync_addresses(
+def route_candidates(
     doc: MachinesDocument,
     found_list: Sequence[mdns.DiscoveredMachine],
-) -> Tuple[MachinesDocument, List[str]]:
-    """Return the document with moved machines updated, and the ids that moved."""
-    matches: Dict[str, List[Tuple[int, mdns.DiscoveredMachine]]] = {}
+) -> List[Tuple[MachineConfig, mdns.DiscoveredMachine]]:
+    """Find unambiguous changed endpoints for machines with a recorded daemon ID."""
+    matches: Dict[str, Dict[Tuple[str, int], mdns.DiscoveredMachine]] = {}
     for found in found_list:
-        machine, priority = _best_match(doc, found)
-        if machine is not None:
-            matches.setdefault(machine.id, []).append((priority, found))
-
-    updated: List[MachineConfig] = []
-    changed: List[str] = []
+        matches.setdefault(found.id, {})[(found.address, found.port)] = found
+    candidates = []
     for machine in doc.machines:
-        candidates = matches.get(machine.id, [])
-        highest = max((priority for priority, _ in candidates), default=0)
-        preferred = [found for priority, found in candidates if priority == highest]
-        if len(preferred) == 1:
-            found = preferred[0]
+        endpoints = matches.get(machine.daemon_machine_id, {})
+        if machine.daemon_machine_id and len(endpoints) == 1:
+            found = next(iter(endpoints.values()))
             if (machine.host, machine.daemon_port) != (found.address, found.port):
-                machine = replace(machine, host=found.address, daemon_port=found.port)
-                changed.append(machine.id)
-        updated.append(machine)
-    if not changed:
-        return doc, changed
-    return MachinesDocument(machines=tuple(updated), selected_id=doc.selected_id), changed
+                candidates.append((machine, found))
+    return candidates
 
 
 def unique_display_name(doc: MachinesDocument, display: str) -> str:

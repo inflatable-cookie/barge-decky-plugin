@@ -5,7 +5,8 @@ Schema v3 (current) keeps the machine list and the remembered selection in
 `keys/<machine-id>.key` with owner-only (0o600) permissions. A machine also
 records the daemon's stable ID (`daemon_machine_id`, 32 lowercase hex) and the
 client ID it was paired as (`client_id`), both learned from barged; the local
-file-safe `id` stays the plugin's own handle.
+file-safe `id` stays the plugin's own handle. MAC-verified state adds a public
+`daemon_pin` to this record.
 
 Schema v2 (v0.2.0) had neither field. It is read as-is, with both left empty
 until a poll or a pairing fills them in. Schema v1 (v0.1.0) kept one machine in
@@ -17,7 +18,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Literal, Optional, Tuple
 
@@ -154,6 +155,7 @@ class MachineConfig:
     tailscale_name: str = ""
     tailscale_ip: str = ""
     last_path: Optional[RoutePath] = None
+    daemon_pin: Optional[protocol.DaemonPin] = None
 
     @property
     def is_configured(self) -> bool:
@@ -187,6 +189,7 @@ class MachineConfig:
         tailscale_name: str = "",
         tailscale_ip: str = "",
         last_path: Optional[str] = None,
+        daemon_pin: Optional[protocol.DaemonPin] = None,
     ) -> MachineConfig:
         """Build and validate a MachineConfig from user input."""
         if not is_valid_machine_id(machine_id):
@@ -198,6 +201,9 @@ class MachineConfig:
         valid_broadcast = wol.validate_broadcast(broadcast)
         valid_wol_port = validate_port(wol_port, "Wake-on-LAN port")
         valid_delay = protocol.validate_delay_s(delay_s)
+        valid_daemon_id = validate_daemon_machine_id(daemon_machine_id)
+        if daemon_pin is not None and daemon_pin.machine_id != valid_daemon_id:
+            raise BargeError("unknown_state", "daemon pin does not match the saved machine ID")
         return cls(
             id=machine_id,
             name=valid_name,
@@ -207,15 +213,16 @@ class MachineConfig:
             broadcast=valid_broadcast,
             wol_port=valid_wol_port,
             delay_s=valid_delay,
-            daemon_machine_id=validate_daemon_machine_id(daemon_machine_id),
+            daemon_machine_id=valid_daemon_id,
             client_id=validate_client_id(client_id),
             tailscale_name=validate_optional_host(tailscale_name, "tailscale name"),
             tailscale_ip=validate_optional_host(tailscale_ip, "tailscale ip"),
             last_path=validate_last_path(last_path),
+            daemon_pin=daemon_pin,
         )
 
     def to_public_dict(self) -> Dict[str, Any]:
-        """Serialize non-secret machine fields for UI or disk."""
+        """Serialize machine fields used by the UI."""
         return {
             "id": self.id,
             "name": self.name,
@@ -231,6 +238,12 @@ class MachineConfig:
             "tailscale_ip": self.tailscale_ip,
             "last_path": self.last_path,
         }
+
+    def to_storage_dict(self) -> Dict[str, Any]:
+        data = self.to_public_dict()
+        if self.daemon_pin is not None:
+            data["daemon_pin"] = asdict(self.daemon_pin)
+        return data
 
 
 @dataclass(frozen=True)
@@ -303,7 +316,7 @@ class ConfigStore:
         payload = {
             "schema": MACHINES_SCHEMA,
             "selected": document.selected_id,
-            "machines": [machine.to_public_dict() for machine in document.machines],
+            "machines": [machine.to_storage_dict() for machine in document.machines],
         }
         encoded = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
         atomic_write_owner_only(
@@ -385,6 +398,7 @@ class ConfigStore:
 
     def _machine_from_dict(self, entry: Dict[str, Any]) -> MachineConfig:
         try:
+            pin = entry.get("daemon_pin")
             return MachineConfig.validated(
                 machine_id=str(entry.get("id", "")),
                 name=str(entry.get("name", "")),
@@ -399,6 +413,7 @@ class ConfigStore:
                 tailscale_name=self._optional_str(entry, "tailscale_name"),
                 tailscale_ip=self._optional_str(entry, "tailscale_ip"),
                 last_path=self._optional_str(entry, "last_path") or None,
+                daemon_pin=protocol.DaemonPin(**pin) if pin is not None else None,
             )
         except (BargeError, TypeError, ValueError) as exc:
             message = exc.message if isinstance(exc, BargeError) else str(exc)

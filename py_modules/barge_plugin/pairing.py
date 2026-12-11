@@ -1,10 +1,8 @@
 """Ephemeral X25519 + HKDF-SHA256 pairing key exchange and six-digit code.
 
-Port of `crates/barge-machine/src/pair.rs`. Both sides generate an ephemeral
-X25519 keypair, derive the 256-bit client HMAC key with HKDF-SHA256 over
-`salt = client_public || daemon_public` and `info = "barge-pair-v1"`, and derive
-the six-digit verification code from
-`SHA-256("barge-pair-code-v1\\0" || client_public || daemon_public)`.
+Port of `crates/barge-machine/src/pair.rs`. Both sides derive the client HMAC
+key and six-digit verification code from their ephemeral X25519 keypairs.
+V2 uses its own domains and commits to the client public key before reveal.
 
 The derived key and the local secret are never rendered by `repr` or logged.
 """
@@ -22,6 +20,7 @@ from .errors import BargeError
 
 HKDF_INFO = b"barge-pair-v1"
 CODE_PREFIX = b"barge-pair-code-v1\0"
+COMMIT_PREFIX = b"barge-pair-commit-v2\0"
 KEY_BYTES_LEN = 32
 PUBLIC_KEY_HEX_LEN = 64
 
@@ -45,9 +44,18 @@ def hkdf_sha256(ikm: bytes, salt: bytes, info: bytes, length: int = KEY_BYTES_LE
 
 def verification_code(client_public: bytes, daemon_public: bytes) -> str:
     """Six-digit verification code shown on both sides of a pairing request."""
-    digest = hashlib.sha256(CODE_PREFIX + client_public + daemon_public).digest()
+    return _code(CODE_PREFIX, client_public + daemon_public)
+
+
+def _code(prefix: bytes, public_keys: bytes) -> str:
+    digest = hashlib.sha256(prefix + public_keys).digest()
     value = int.from_bytes(digest[0:4], "big") % 1_000_000
     return f"{value:06d}"
+
+
+def pairing_commitment(client_public: bytes) -> str:
+    """Commit to the raw 32-byte client public key."""
+    return hashlib.sha256(COMMIT_PREFIX + client_public).hexdigest()
 
 
 def parse_public_key(value: str) -> bytes:
@@ -110,6 +118,15 @@ class PairingKeyPair:
 
     def derive(self, peer_public: bytes, role: PairRole) -> DerivedPairing:
         """Derive the client HMAC key and code, placing the public keys by role."""
+        return self._derive(peer_public, role, HKDF_INFO, CODE_PREFIX)
+
+    def derive_v2(self, peer_public: bytes, role: PairRole) -> DerivedPairing:
+        """Derive the v2 key and code in their own domains."""
+        return self._derive(peer_public, role, b"barge-pair-v2", b"barge-pair-code-v2\0")
+
+    def _derive(
+        self, peer_public: bytes, role: PairRole, info: bytes, code_prefix: bytes,
+    ) -> DerivedPairing:
         if role not in ("client", "daemon"):
             raise BargeError("usage", f"unknown pairing role {role!r}")
         shared = x25519.shared_secret(self._secret, peer_public)
@@ -118,5 +135,6 @@ class PairingKeyPair:
         else:
             client_public, daemon_public = peer_public, self._public
 
-        key = hkdf_sha256(shared, client_public + daemon_public, HKDF_INFO)
-        return DerivedPairing(key=key, code=verification_code(client_public, daemon_public))
+        public_keys = client_public + daemon_public
+        key = hkdf_sha256(shared, public_keys, info)
+        return DerivedPairing(key=key, code=_code(code_prefix, public_keys))

@@ -21,9 +21,15 @@ from barge_plugin import mdns, pairing, protocol
 from barge_plugin.config import ConfigStore
 from barge_plugin.errors import BargeError
 from barge_plugin.service import BargeService
-from barge_plugin.transport import UnixSocketHttpTransport
+from barge_plugin.transport import DaemonClient, UnixSocketHttpTransport
 from fake_daemon import FakeBarged
 from support import FakeBrowser, NullTransport, ShortTimeoutTransport
+
+
+@pytest.fixture
+def control_socket_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    # AF_UNIX limits path length. Avoid the long per-test directory name.
+    return tmp_path_factory.mktemp("u") / "s"
 
 
 def request_pairing(fake: FakeBarged, client_name: str) -> Tuple[pairing.PairingKeyPair, Dict[str, Any]]:
@@ -240,12 +246,17 @@ def test_malformed_request_id_is_refused_before_any_call(tmp_path: Path) -> None
     asyncio.run(scenario())
 
 
-def test_a_new_daemon_serves_local_approval_over_the_control_socket(tmp_path: Path) -> None:
+def test_v2_local_approval_on_the_control_socket_requires_reveal(
+    tmp_path: Path, control_socket_path: Path,
+) -> None:
     async def scenario() -> None:
-        with FakeBarged(control_socket=True) as fake:
+        with FakeBarged(control_socket_path=control_socket_path, modern=True) as fake:
             assert fake.socket_path is not None
-            _keys, started = request_pairing(fake, "Steam Deck")
-            request_id = started["request_id"]
+            deck = DaemonClient.for_lan_unauthenticated("127.0.0.1", fake.port)
+            keys = pairing.PairingKeyPair.generate()
+            started = deck.commit_pair("Steam Deck", pairing.pairing_commitment(keys.public_key))
+            assert started is not None
+            request_id = started.request_id
             browser = FakeBrowser()
             browser.machines = [discovered(fake)]
             svc = build_service(tmp_path / "settings", browser)
@@ -255,6 +266,13 @@ def test_a_new_daemon_serves_local_approval_over_the_control_socket(tmp_path: Pa
 
             assert this_pc["available"] is True
             assert this_pc["port"] == fake.port
+            assert this_pc["pending"] == []
+            refused = await svc.approve_pair(request_id)
+            assert refused["ok"] is False
+            assert "has not revealed" in refused["error"]
+            assert not fake.client_keys
+            await asyncio.to_thread(deck.reveal_pair, request_id, keys.public_key_hex())
+            this_pc = (await svc.poll_once())["this_pc"]
             assert [item["request_id"] for item in this_pc["pending"]] == [request_id]
             # The socket path came from the loopback control-socket route, and
             # pending was read over the socket with Host: localhost, no auth.
@@ -291,9 +309,11 @@ def test_a_new_daemon_serves_local_approval_over_the_control_socket(tmp_path: Pa
     asyncio.run(scenario())
 
 
-def test_a_401_on_tcp_falls_back_to_the_control_socket(tmp_path: Path) -> None:
+def test_a_401_on_tcp_falls_back_to_the_control_socket(
+    tmp_path: Path, control_socket_path: Path,
+) -> None:
     async def scenario() -> None:
-        with FakeBarged(control_socket=True) as fake:
+        with FakeBarged(control_socket_path=control_socket_path) as fake:
             _keys, started = request_pairing(fake, "Living room laptop")
             request_id = started["request_id"]
             # A current daemon refuses the unsigned loopback TCP read outright.
@@ -361,8 +381,10 @@ def test_an_old_daemon_without_a_control_socket_keeps_loopback_approval(
     asyncio.run(scenario())
 
 
-def test_the_socket_transport_never_sends_origin_and_forces_localhost_host() -> None:
-    with FakeBarged(control_socket=True) as fake:
+def test_the_socket_transport_never_sends_origin_and_forces_localhost_host(
+    control_socket_path: Path,
+) -> None:
+    with FakeBarged(control_socket_path=control_socket_path) as fake:
         assert fake.socket_path is not None
         _keys, started = request_pairing(fake, "Steam Deck")
         transport = UnixSocketHttpTransport(fake.socket_path)

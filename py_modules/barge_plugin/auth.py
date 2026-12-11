@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import secrets
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -18,6 +19,7 @@ TIMESTAMP_HEADER = "x-barge-timestamp"
 NONCE_HEADER = "x-barge-nonce"
 SIGNATURE_HEADER = "x-barge-signature"
 CLIENT_ID_HEADER = "x-barge-client-id"
+RESPONSE_SIGNATURE_HEADER = "x-barge-response-signature"
 
 KEY_BYTES_LEN = 32
 NONCE_BYTES_LEN = 16
@@ -93,6 +95,24 @@ def verify_request(
         return False
     expected = bytes.fromhex(sign_request(key, method, path, timestamp, nonce, body))
     return hmac.compare_digest(expected, provided)
+
+
+@dataclass(frozen=True)
+class ResponseMac:
+    """Authenticate replies to one request, including its fresh nonce."""
+
+    key: bytes = field(repr=False)
+    request_signature: str
+
+    def sign(self, status: int, kind: str, body: bytes) -> str:
+        prefix = f"barge-response-v1\n{self.request_signature}\n{status}\n{kind}\n"
+        return hmac.new(self.key, prefix.encode("ascii") + body, hashlib.sha256).hexdigest()
+
+    def verify(self, status: int, kind: str, body: bytes, tag: str) -> bool:
+        provided = decode_lowercase_hex(tag, SIGNATURE_BYTES_LEN)
+        if provided is None:
+            return False
+        return hmac.compare_digest(bytes.fromhex(self.sign(status, kind, body)), provided)
 
 
 def write_key_owner_only(path: Path, key_hex: str) -> None:

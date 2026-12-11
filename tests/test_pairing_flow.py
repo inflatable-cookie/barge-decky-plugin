@@ -11,11 +11,12 @@ from typing import Any
 
 import pytest
 
-from barge_plugin import mdns
+from barge_plugin import mdns, pairing, protocol
 from barge_plugin.config import ConfigStore, MachineConfig, MachinesDocument
 from barge_plugin.errors import BargeError
 from barge_plugin.pair_flow import default_client_name
 from barge_plugin.service import BargeService
+from barge_plugin.transport import DaemonClient
 from fake_daemon import FakeBarged
 from support import FakeBrowser, NullTransport, ShortTimeoutTransport
 
@@ -41,9 +42,10 @@ def build_service(settings: Path, browser: FakeBrowser) -> BargeService:
     )
 
 
-def test_pairing_approval_saves_the_key_and_learned_details(tmp_path: Path) -> None:
+@pytest.mark.parametrize("modern", [False, True], ids=["legacy", "v2"])
+def test_pairing_approval_saves_the_key_and_learned_details(tmp_path: Path, modern: bool) -> None:
     async def scenario() -> None:
-        with FakeBarged() as fake:
+        with FakeBarged(modern=modern) as fake:
             browser = FakeBrowser()
             browser.machines = [discovered(fake)]
             svc = build_service(tmp_path / "settings", browser)
@@ -58,6 +60,14 @@ def test_pairing_approval_saves_the_key_and_learned_details(tmp_path: Path) -> N
             assert started["pairing"]["status"] == "waiting"
             # The code the Deck shows is the code barged derived for the same exchange.
             assert started["pairing"]["code"] == fake.pending_codes()[request_id]
+            pair_posts = [
+                path for method, path, _ in fake.requests
+                if method == "POST" and path.startswith("/v1/pair")
+            ]
+            if modern:
+                assert pair_posts == ["/v1/pair", f"/v1/pair/{request_id}/reveal"]
+            else:
+                assert pair_posts == ["/v1/pair", "/v1/pair"]
 
             still_waiting = await svc.pairing_status()
             assert still_waiting["pairing"]["status"] == "waiting"
@@ -80,6 +90,12 @@ def test_pairing_approval_saves_the_key_and_learned_details(tmp_path: Path) -> N
             assert machine.broadcast == fake.broadcast
             assert machine.host == "127.0.0.1"
             assert machine.daemon_port == fake.port
+            if modern:
+                assert machine.daemon_pin == protocol.DaemonPin(
+                    fake.machine_id, fake.sealing_public_key, pinned_tofu=False,
+                )
+            else:
+                assert machine.daemon_pin is None
 
             stored_key = store.read_key(local_id)
             assert stored_key is not None
@@ -102,6 +118,108 @@ def test_pairing_approval_saves_the_key_and_learned_details(tmp_path: Path) -> N
             assert stored_key.hex() not in snapshot
             assert stored_key.hex() not in settings
             assert "lan_key" not in snapshot
+
+    asyncio.run(scenario())
+
+
+def test_v2_approval_is_refused_until_the_committed_key_is_revealed() -> None:
+    with FakeBarged(modern=True) as fake:
+        client = DaemonClient.for_lan_unauthenticated("127.0.0.1", fake.port)
+        approver_key = b"\x07" * 32
+        fake.client_keys["legacy"] = approver_key
+        approver = DaemonClient.for_lan("127.0.0.1", fake.port, approver_key)
+        keys = pairing.PairingKeyPair.generate()
+        committed = client.commit_pair("Steam Deck", pairing.pairing_commitment(keys.public_key))
+        assert committed is not None
+        request_id = committed.request_id
+        assert client.pair_status(request_id).status == "pending"
+        assert approver.pending_pairs().requests == []
+        with pytest.raises(BargeError, match="has not revealed"):
+            approver.approve_pair(request_id)
+        assert fake.client_keys == {"legacy": approver_key}
+        wrong_key = pairing.PairingKeyPair.generate().public_key_hex()
+        with pytest.raises(BargeError, match="does not match commitment"):
+            client.reveal_pair(request_id, wrong_key)
+        with pytest.raises(BargeError, match="has not revealed"):
+            approver.approve_pair(request_id)
+
+        assert client.reveal_pair(request_id, keys.public_key_hex()).status == "pending"
+        request = approver.pending_pairs().requests[0]
+        assert request.code == keys.derive_v2(
+            pairing.parse_public_key(committed.public_key), "client",
+        ).code
+        assert approver.approve_pair(request_id).request_id == request_id
+
+
+@pytest.mark.parametrize("fault", ["unsigned", "wrong_id", "missing_sealing_key"])
+def test_v2_approval_requires_signed_state_with_the_discovered_identity(
+    tmp_path: Path, fault: str,
+) -> None:
+    async def scenario() -> None:
+        with FakeBarged(modern=True) as fake:
+            browser = FakeBrowser()
+            browser.machines = [discovered(fake)]
+            settings = tmp_path / "settings"
+            service = build_service(settings, browser)
+            await service.discover()
+            started = await service.start_pairing(fake.machine_id)
+            fake.decide(started["pairing"]["request_id"], "approved")
+            if fault == "unsigned":
+                fake.sign_responses = False
+            elif fault == "wrong_id":
+                fake.machine_id = "cd" * 16
+            else:
+                fake.sealing_public_key = ""
+
+            result = await service.pairing_status()
+            assert result["ok"] is False
+            assert result["pairing"]["status"] == "failed"
+            assert ConfigStore(settings).load().machines == ()
+            assert not (settings / "keys").exists()
+
+    asyncio.run(scenario())
+
+
+def test_v2_pairing_retries_a_transient_state_failure_after_approval(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        with FakeBarged(modern=True) as fake:
+            browser = FakeBrowser()
+            browser.machines = [discovered(fake)]
+            settings = tmp_path / "settings"
+            service = build_service(settings, browser)
+            await service.discover()
+            started = await service.start_pairing(fake.machine_id)
+            fake.decide(started["pairing"]["request_id"], "approved")
+            fake.state_status = 503
+            pending = await service.pairing_status()
+            assert pending["pairing"]["status"] == "waiting"
+            assert ConfigStore(settings).load().machines == ()
+
+            fake.state_status = None
+            paired = await service.pairing_status()
+            assert paired["pairing"]["status"] == "approved"
+            assert ConfigStore(settings).load().selected.daemon_pin is not None
+
+    asyncio.run(scenario())
+
+
+def test_pairing_commit_refusal_does_not_fall_back_for_a_busy_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        with FakeBarged(modern=True) as fake:
+            monkeypatch.setattr(
+                fake, "_start_pair",
+                lambda body: (409, fake._error("too_many_pending", "too many pending pairing requests")),
+            )
+            browser = FakeBrowser()
+            browser.machines = [discovered(fake)]
+            service = build_service(tmp_path / "settings", browser)
+            await service.discover()
+            result = await service.start_pairing(fake.machine_id)
+            assert result["ok"] is False
+            assert "too many pending" in result["error"]
+            assert [path for method, path, _ in fake.requests if method == "POST"] == ["/v1/pair"]
 
     asyncio.run(scenario())
 
@@ -214,9 +332,14 @@ def test_pairing_an_unreachable_or_already_paired_machine_is_refused(tmp_path: P
     asyncio.run(scenario())
 
 
-def test_rediscovery_moves_a_paired_machine_by_its_daemon_id(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "candidate", ["confirmed", "unsigned", "wrong_port", "wrong_address", "wrong_id", "wrong_pin"],
+)
+def test_rediscovery_requires_signed_state_confirming_the_new_endpoint(
+    tmp_path: Path, candidate: str,
+) -> None:
     async def scenario() -> None:
-        with FakeBarged() as fake:
+        with FakeBarged(modern=True) as fake, FakeBarged(modern=True) as moved_fake:
             browser = FakeBrowser()
             browser.machines = [discovered(fake)]
             svc = build_service(tmp_path / "settings", browser)
@@ -227,16 +350,27 @@ def test_rediscovery_moves_a_paired_machine_by_its_daemon_id(tmp_path: Path) -> 
             local_id = approved["pairing"]["machine_id"]
             store = ConfigStore(tmp_path / "settings")
             key_before = store.read_key(local_id)
-
-            browser.machines = [discovered(fake, address="127.0.0.2")]
-            moved = await svc.discover()
+            moved_fake.client_keys.update(fake.client_keys)
+            browser.machines = [discovered(moved_fake)]
+            if candidate == "unsigned":
+                moved_fake.sign_responses = False
+            elif candidate == "wrong_port":
+                moved_fake.lan_endpoint = f"127.0.0.1:{fake.port}"
+            elif candidate == "wrong_address":
+                moved_fake.lan_endpoint = f"127.0.0.2:{moved_fake.port}"
+            elif candidate == "wrong_id":
+                moved_fake.machine_id = "cd" * 16
+            elif candidate == "wrong_pin":
+                moved_fake.sealing_public_key = "33" * 32
+            found = await svc.discover()
 
             machine = store.load().get(local_id)
             assert machine is not None
-            assert machine.host == "127.0.0.2"
+            assert machine.daemon_port == (moved_fake.port if candidate == "confirmed" else fake.port)
             assert machine.daemon_machine_id == fake.machine_id
             assert store.read_key(local_id) == key_before
-            assert moved["state"]["discovered"] == []
+            assert found["state"]["discovered"] == []
+            assert any(path == "/v1/state" for _, path, _ in moved_fake.requests)
 
     asyncio.run(scenario())
 
@@ -266,13 +400,13 @@ def test_legacy_machine_is_hidden_by_address_or_hostname(tmp_path: Path, host: s
         result = await svc.discover()
 
         assert result["state"]["discovered"] == []
-        assert store.load().machines == (replace(saved, host="192.0.2.55", daemon_port=9788),)
+        assert store.load().machines == (saved,)
 
     asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("same_advertised_id", [True, False])
-def test_discovery_uses_reported_mac_after_a_legacy_machine_moves(
+def test_discovery_uses_reported_mac_for_display_without_following_the_endpoint(
     tmp_path: Path, same_advertised_id: bool,
 ) -> None:
     async def scenario() -> None:
@@ -298,17 +432,47 @@ def test_discovery_uses_reported_mac_after_a_legacy_machine_moves(
             assert store.read_key(saved.id) == key
             if same_advertised_id:
                 assert result["state"]["discovered"] == []
-                expected = replace(
-                    saved,
-                    host="127.0.0.1",
-                    daemon_machine_id=fake.machine_id,
-                    broadcast=fake.broadcast,
-                    last_path="lan",
-                )
-                assert store.load().machines == (expected,)
             else:
                 assert result["state"]["discovered"] == [advertisement.to_dict()]
-                assert store.load().machines == (saved,)
+            assert store.load().machines == (saved,)
+
+    asyncio.run(scenario())
+
+
+def test_first_signed_state_pins_an_existing_pairing_across_restarts(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        with FakeBarged(modern=True) as fake:
+            settings = tmp_path / "settings"
+            store = ConfigStore(settings)
+            saved = MachineConfig.validated(
+                machine_id="pc", name="pc", host="127.0.0.1", daemon_port=fake.port, mac="",
+            )
+            store.save(MachinesDocument(machines=(saved,), selected_id=saved.id))
+            key = bytes.fromhex("22" * 32)
+            fake.client_keys["legacy"] = key
+            store.save_key(saved.id, key.hex())
+            service = build_service(settings, FakeBrowser())
+            fake.sign_responses = False
+
+            assert (await service.poll_once())["reachable"] is True
+            assert store.load().selected.daemon_pin is None
+            fake.sign_responses = True
+            assert (await service.poll_once())["reachable"] is True
+            pin = protocol.DaemonPin(fake.machine_id, fake.sealing_public_key, pinned_tofu=True)
+            assert store.load().selected.daemon_pin == pin
+            saved_json = json.loads((settings / "machines.json").read_text())
+            assert saved_json["machines"][0]["daemon_pin"]["pinned_tofu"] is True
+            assert key.hex() not in (settings / "machines.json").read_text()
+
+            service = build_service(settings, FakeBrowser())
+            fake.sign_responses = False
+            refused = await service.poll_once()
+            assert "invalid daemon response authentication" in refused["error"]
+            fake.sign_responses = True
+            fake.sealing_public_key = "33" * 32
+            refused = await service.poll_once()
+            assert "sealing key differs from its stored pin" in refused["error"]
+            assert store.load().selected.daemon_pin == pin
 
     asyncio.run(scenario())
 
