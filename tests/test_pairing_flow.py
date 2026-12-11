@@ -477,6 +477,120 @@ def test_first_signed_state_pins_an_existing_pairing_across_restarts(tmp_path: P
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("rotate_sealing_key", [True, False], ids=["rotation", "tofu"])
+def test_repair_saved_machine_keeps_settings_and_refreshes_pin(
+    tmp_path: Path, rotate_sealing_key: bool,
+) -> None:
+    async def scenario() -> None:
+        with FakeBarged(modern=True) as fake:
+            store = ConfigStore(tmp_path)
+            initial_pin = (
+                protocol.DaemonPin(fake.machine_id, fake.sealing_public_key, pinned_tofu=False)
+                if rotate_sealing_key else None
+            )
+            saved = MachineConfig.validated(
+                machine_id="custom-pc", name="Custom-PC", host="127.0.0.1", daemon_port=fake.port,
+                mac="00:11:22:33:44:aa", broadcast="192.0.2.127", wol_port=7, delay_s=35,
+                daemon_machine_id=fake.machine_id, client_id="legacy", daemon_pin=initial_pin,
+                tailscale_name="pc.tail0000.ts.net", last_path="lan",
+            )
+            other = MachineConfig.validated(
+                machine_id="other", name="Other", host="127.0.0.1", mac="",
+            )
+            store.save(MachinesDocument(machines=(saved, other), selected_id=other.id))
+            key = b"\x22" * 32
+            fake.client_keys["legacy"] = key
+            store.save_key(saved.id, key.hex())
+            service = build_service(tmp_path, FakeBrowser())
+            await service.poll_once()
+            before = store.load().get(saved.id)
+            assert before is not None and before.daemon_pin is not None
+            assert before.daemon_pin.pinned_tofu is not rotate_sealing_key
+
+            already_paired = await service.start_saved_pairing(saved.id)
+            assert already_paired["ok"] is False
+            assert "already paired" in already_paired["error"]
+            assert not fake.pending
+            if rotate_sealing_key:
+                fake.sealing_public_key = "33" * 32
+                await service.poll_once()
+                assert any(
+                    entry["machine_id"] == saved.id and "sealing key differs" in entry["message"]
+                    for entry in service.get_error_log()["entries"]
+                )
+
+            assert (await service.unpair(saved.id))["ok"]
+            assert store.load().get(saved.id) == before
+            assert store.read_key(saved.id) is None
+
+            started = await service.start_saved_pairing(saved.id)
+            assert started["ok"], started.get("error")
+            assert started["state"]["discovered"] == []
+            request_id = started["pairing"]["request_id"]
+            assert started["pairing"]["code"] == fake.pending_codes()[request_id]
+            assert started["pairing"]["name"] == saved.name
+            fake.decide(request_id, "approved", "fresh-client")
+
+            result = await service.pairing_status()
+            assert result["pairing"]["status"] == "approved"
+            assert result["pairing"]["machine_id"] == saved.id
+            pin = protocol.DaemonPin(fake.machine_id, fake.sealing_public_key, pinned_tofu=False)
+            assert store.load() == MachinesDocument(
+                machines=(replace(before, client_id="fresh-client", daemon_pin=pin), other),
+                selected_id=other.id,
+            )
+            assert store.read_key(saved.id) == fake.client_keys["fresh-client"] != key
+            checked = await service.poll_once()
+            assert next(machine for machine in checked["machines"] if machine["id"] == saved.id)["reachable"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("case", ["legacy", "different_id", "removed"])
+def test_repair_saved_machine_refuses_to_replace_the_registration(
+    tmp_path: Path, case: str,
+) -> None:
+    async def scenario() -> None:
+        with FakeBarged(modern=case != "legacy") as fake:
+            store = ConfigStore(tmp_path)
+            saved_id = "ab" * 16
+            pin = protocol.DaemonPin(saved_id, "22" * 32, pinned_tofu=True)
+            saved = MachineConfig.validated(
+                machine_id="pc", name="Saved-PC", host="127.0.0.1", daemon_port=fake.port,
+                mac="", daemon_machine_id=saved_id, daemon_pin=pin,
+            )
+            store.save(MachinesDocument(machines=(saved,), selected_id=saved.id))
+            service = build_service(tmp_path, FakeBrowser())
+            if case == "different_id":
+                fake.machine_id = "cd" * 16
+
+            started = await service.start_saved_pairing(saved.id)
+            if case == "legacy":
+                assert started["ok"] is False
+                assert "requires commit-reveal pairing" in started["error"]
+                assert [path for method, path, _ in fake.requests if method == "POST"] == [
+                    "/v1/pair",
+                ]
+                assert not fake.pending
+                assert store.load().get(saved.id) == saved
+            else:
+                assert started["ok"], started.get("error")
+                if case == "removed":
+                    assert (await service.remove_machine(saved.id))["ok"]
+                fake.decide(started["pairing"]["request_id"], "approved")
+                result = await service.pairing_status()
+                assert result["pairing"]["status"] == "failed"
+                if case == "different_id":
+                    assert "different machine ID" in result["error"]
+                    assert store.load().get(saved.id) == saved
+                else:
+                    assert "settings changed during pairing" in result["error"]
+                    assert store.load().machines == ()
+            assert store.read_key(saved.id) is None
+
+    asyncio.run(scenario())
+
+
 def test_state_fills_missing_details_and_preserves_configured_ones(tmp_path: Path) -> None:
     async def scenario() -> None:
         with FakeBarged() as fake:

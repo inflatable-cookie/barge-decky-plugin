@@ -18,6 +18,7 @@ import {
   removeMachine,
   saveSettings,
   startPairing,
+  startSavedPairing,
   unpair,
 } from "./api";
 import { ClientsSection } from "./ClientsSection";
@@ -195,6 +196,14 @@ export function SettingsView({ snapshot, onUpdated, onBack }: SettingsViewProps)
     });
   };
 
+  const handlePairSavedMachine = (machineId: string) => {
+    void runBusy(async () => {
+      const res = await startSavedPairing(machineId);
+      onUpdated(res.state);
+      if (!res.ok) setError(res.error ?? "Could not start pairing");
+    });
+  };
+
   const handleCancelPairing = () => {
     void runBusy(async () => {
       const res = await cancelPairing();
@@ -268,7 +277,7 @@ export function SettingsView({ snapshot, onUpdated, onBack }: SettingsViewProps)
     showModal(
       <ConfirmModal
         strTitle={`Remove the pairing key for ${target.name}?`}
-        strDescription="This clears the stored LAN key for this machine on this Steam Deck. Pair it again, or paste or import a key from barged pair, to query state or send power actions."
+        strDescription="This removes the LAN key from this Steam Deck. Use Re-pair in Settings to pair with the same PC again."
         strOKButtonText="Unpair"
         strCancelButtonText="Cancel"
         bDestructiveWarning={true}
@@ -326,7 +335,7 @@ export function SettingsView({ snapshot, onUpdated, onBack }: SettingsViewProps)
     ? "Paste the key below to pair this machine when you save, or import a key file after saving."
     : paired
       ? "Paired (key stored owner-only in Decky settings)"
-      : "Not paired — add the machine above, or paste or import a key";
+      : "Re-pair above, or paste or import a LAN key.";
 
   return (
     <>
@@ -360,6 +369,17 @@ export function SettingsView({ snapshot, onUpdated, onBack }: SettingsViewProps)
         {notice && !error && (
           <PanelSectionRow>
             <Field label="Saved" description={notice} />
+          </PanelSectionRow>
+        )}
+        {editing && !paired && snapshot.pairing?.status !== "waiting" && (
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              disabled={busy}
+              onClick={() => handlePairSavedMachine(editing.id)}
+            >
+              {`Re-pair ${editing.name}`}
+            </ButtonItem>
           </PanelSectionRow>
         )}
       </PanelSection>

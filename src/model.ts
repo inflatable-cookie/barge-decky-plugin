@@ -140,7 +140,7 @@ export function pairingOutcome(session: PairingSession): string {
     case "denied":
       return `${session.name} denied the pairing request`;
     case "expired":
-      return "The pairing request expired — search again and add the machine";
+      return "The pairing request expired. Try again.";
     case "failed":
       return session.error || "Pairing failed";
     default:

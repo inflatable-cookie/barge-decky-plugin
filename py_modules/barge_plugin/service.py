@@ -38,7 +38,7 @@ from .transport import DEFAULT_TIMEOUT_S, DaemonClient, HttpTransport, StdlibHtt
 
 EmitFn = Callable[[str, Any], Awaitable[None]]
 
-NOT_PAIRED_MESSAGE = "Not paired — paste or import your LAN key in Settings."
+NOT_PAIRED_MESSAGE = "Not paired. Re-pair or add a LAN key in Settings."
 UNREACHABLE = "unreachable"
 
 
@@ -179,13 +179,22 @@ class BargeService:
         client_name: str = "",
     ) -> Dict[str, Any]:
         """Add a discovered machine and open a pairing request with it."""
+        return await self._start_pairing(discovered_id, client_name, saved=False)
+
+    async def start_saved_pairing(self, machine_id: str) -> Dict[str, Any]:
+        """Open a v2 pairing request at an unpaired saved machine's LAN address."""
+        return await self._start_pairing(machine_id, "", saved=True)
+
+    async def _start_pairing(
+        self, target_id: str, client_name: str, *, saved: bool,
+    ) -> Dict[str, Any]:
         try:
-            found = self._find_discovered(discovered_id)
-            view = await self._pair_flow.start(found, client_name)
+            target = self._resolve(target_id) if saved else self._find_discovered(target_id)
+            view = await self._pair_flow.start(target, client_name)
         except BargeError as exc:
             return {"ok": False, "error": exc.message, "state": self.snapshot()}
 
-        self._log_info(f"Started pairing with {found.name}; waiting for approval")
+        self._log_info(f"Started pairing with {target.name}; waiting for approval")
         snap = self.snapshot()
         await self._emit_state(snap)
         return {"ok": True, "pairing": view, "state": snap}

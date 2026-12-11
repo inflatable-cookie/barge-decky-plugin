@@ -32,13 +32,13 @@ export function DiscoverySection({
   const discovered = snapshot.discovered;
 
   return (
-    <PanelSection title="Found on Your Network">
+    <PanelSection title={pairing ? "Pairing" : "Found on Your Network"}>
       {waiting && pairing && (
         <>
           <PanelSectionRow>
             <Field
               label={`Code ${formatPairingCode(pairing.code)}`}
-              description={`Waiting for approval on ${pairing.name}. Approve the request there to finish pairing.`}
+              description={`Compare this code with the one on ${pairing.name}, then approve there.`}
             />
           </PanelSectionRow>
           <PanelSectionRow>
@@ -57,7 +57,7 @@ export function DiscoverySection({
       {pairing && !waiting && (
         <>
           <PanelSectionRow>
-            <Field label="Pairing" description={pairingOutcome(pairing)} />
+            <Field label="Status" description={pairingOutcome(pairing)} />
           </PanelSectionRow>
           <PanelSectionRow>
             <ButtonItem layout="below" disabled={busy} onClick={onCancelPairing}>

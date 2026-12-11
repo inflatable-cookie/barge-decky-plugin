@@ -1,3 +1,4 @@
 - Use commit-reveal pairing with current Barge daemons. Keep legacy pairing for older daemons.
+- Re-pair a saved machine from Settings after unpairing to keep its settings and refresh its daemon pin.
 - Verify signed replies, remember each daemon's identity, and follow discovery address changes only after the daemon signs a state response confirming the new endpoint.
 - Bump the plugin version to 0.7.0.

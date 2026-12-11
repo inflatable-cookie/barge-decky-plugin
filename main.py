@@ -58,6 +58,10 @@ class Plugin:
         """Start pairing with a discovered machine and return the six-digit code."""
         return await self.service.start_pairing(discovered_id, client_name)
 
+    async def start_saved_pairing(self, machine_id: str) -> Dict[str, Any]:
+        """Start commit-reveal pairing with a saved machine."""
+        return await self.service.start_saved_pairing(machine_id)
+
     async def pairing_status(self) -> Dict[str, Any]:
         """Check the waiting pairing request; saves the machine once approved."""
         return await self.service.pairing_status()

@@ -256,7 +256,9 @@ class DaemonPin:
             raise BargeError("refused", "daemon machine ID differs from its stored pin")
         if state.sealing_public_key != self.sealing_public_key:
             raise BargeError(
-                "refused", "daemon sealing key differs from its stored pin. Verify and re-pair"
+                "refused",
+                "daemon sealing key differs from its stored pin. "
+                "Verify the PC, then unpair and re-pair in Settings",
             )
 
 

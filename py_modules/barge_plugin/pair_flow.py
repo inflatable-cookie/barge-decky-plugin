@@ -12,15 +12,22 @@ from __future__ import annotations
 
 import asyncio
 import socket
-from dataclasses import dataclass
-from typing import Any, Callable, Dict, Literal, Optional
+from dataclasses import dataclass, replace
+from typing import Any, Callable, Dict, Literal, Optional, Tuple, Union
 
 from . import discovery, mdns, pairing, protocol, wol
-from .config import ConfigStore, MachineConfig, machine_id_from_name, safe_optional_host
+from .config import (
+    ConfigStore,
+    MachineConfig,
+    MachinesDocument,
+    machine_id_from_name,
+    safe_optional_host,
+)
 from .errors import BargeError
 from .transport import DaemonClient, HttpTransport
 
 PairingPhase = Literal["waiting", "approved", "denied", "expired", "failed"]
+PairingTarget = Union[mdns.DiscoveredMachine, MachineConfig]
 
 PairedCallback = Callable[[MachineConfig, str], None]
 
@@ -43,7 +50,9 @@ def default_client_name() -> str:
 class PairingSession:
     """One in-flight pairing request. The derived key never leaves this object unwrapped."""
 
-    discovered: mdns.DiscoveredMachine
+    target: PairingTarget
+    client: DaemonClient
+    daemon_machine_id: str
     derived: pairing.DerivedPairing
     request_id: str
     expires_at_unix_ms: int
@@ -58,10 +67,10 @@ class PairingSession:
         return {
             "status": self.status,
             "code": self.derived.code,
-            "name": self.discovered.name,
-            "address": self.discovered.address,
-            "port": self.discovered.port,
-            "daemon_machine_id": self.discovered.id,
+            "name": self.target.name,
+            "address": self.client.host,
+            "port": self.client.port,
+            "daemon_machine_id": self.daemon_machine_id,
             "request_id": self.request_id,
             "expires_at_unix_ms": self.expires_at_unix_ms,
             "machine_id": self.machine_id,
@@ -78,7 +87,7 @@ class PairingUpdate:
 
 
 class PairFlow:
-    """Runs one pairing request at a time against a discovered machine."""
+    """Runs one pairing request at a time against a discovered or saved machine."""
 
     def __init__(
         self,
@@ -111,34 +120,52 @@ class PairFlow:
 
     async def start(
         self,
-        found: mdns.DiscoveredMachine,
+        target: PairingTarget,
         client_name: str = "",
     ) -> Dict[str, Any]:
         """Open a pairing request and return its frontend view, including the code."""
         async with self._lock:
             if self.is_waiting():
                 raise BargeError("usage", "a pairing request is already waiting")
-            existing = discovery.match_machine(self._store.load(), found)
+            doc = self._store.load()
+            if isinstance(target, MachineConfig):
+                if doc.get(target.id) != target:
+                    raise BargeError("refused", "saved machine settings changed. Try again")
+                existing = target
+                address, port = target.host, target.daemon_port
+                daemon_id = target.daemon_machine_id
+            else:
+                existing = discovery.match_machine(doc, target)
+                address, port = target.address, target.port
+                daemon_id = target.id
             if existing is not None and self._store.is_paired(existing.id):
                 raise BargeError("usage", f"{existing.name} is already paired")
             generation = self._generation
             name = client_name.strip() or default_client_name()
-            require_v2 = existing is not None and existing.daemon_pin is not None
-            session = await asyncio.to_thread(self._begin, found, name, require_v2)
+            require_v2 = isinstance(target, MachineConfig) or (
+                existing is not None and existing.daemon_pin is not None
+            )
+            client = DaemonClient.for_lan_unauthenticated(address, port, transport=self._transport)
+            started, derived = await asyncio.to_thread(self._begin, client, name, require_v2)
             if generation != self._generation:
                 raise BargeError("refused", "pairing was cancelled")
-            self._session = session
-            return session.to_dict()
+            self._session = PairingSession(
+                target=target,
+                client=client,
+                daemon_machine_id=daemon_id,
+                derived=derived,
+                request_id=started.request_id,
+                expires_at_unix_ms=started.expires_at_unix_ms,
+                v2=started.schema == protocol.PAIR_COMMIT_RESPONSE_SCHEMA,
+            )
+            return self._session.to_dict()
 
+    @staticmethod
     def _begin(
-        self, found: mdns.DiscoveredMachine, name: str, require_v2: bool,
-    ) -> PairingSession:
+        client: DaemonClient, name: str, require_v2: bool,
+    ) -> Tuple[protocol.PairResponse, pairing.DerivedPairing]:
         keys = pairing.PairingKeyPair.generate()
-        client = DaemonClient.for_lan_unauthenticated(
-            found.address, found.port, transport=self._transport
-        )
         started = client.commit_pair(name, pairing.pairing_commitment(keys.public_key))
-        v2 = started is not None
         if started is not None:
             derived = keys.derive_v2(pairing.parse_public_key(started.public_key), "client")
             client.reveal_pair(started.request_id, keys.public_key_hex())
@@ -148,13 +175,7 @@ class PairFlow:
             keys = pairing.PairingKeyPair.generate()
             started = client.start_pair(name, keys.public_key_hex())
             derived = keys.derive(pairing.parse_public_key(started.public_key), "client")
-        return PairingSession(
-            discovered=found,
-            derived=derived,
-            request_id=started.request_id,
-            expires_at_unix_ms=started.expires_at_unix_ms,
-            v2=v2,
-        )
+        return started, derived
 
     async def poll(self) -> PairingUpdate:
         """Check the request; an approval saves the machine before returning."""
@@ -168,13 +189,8 @@ class PairFlow:
         if session.status != "waiting":
             return PairingUpdate(session.status, session.error)
 
-        client = DaemonClient.for_lan_unauthenticated(
-            session.discovered.address,
-            session.discovered.port,
-            transport=self._transport,
-        )
         try:
-            status = await asyncio.to_thread(client.pair_status, session.request_id)
+            status = await asyncio.to_thread(session.client.pair_status, session.request_id)
         except BargeError as exc:
             # A single failed poll keeps the request open; barged still has it.
             session.error = exc.message
@@ -203,78 +219,14 @@ class PairFlow:
         if self._session is not session:
             return
         try:
-            if state is not None and state.machine_id and state.machine_id != session.discovered.id:
-                raise BargeError("refused", "barged reported a different machine ID")
-            pin = (
-                protocol.DaemonPin.from_state(state, pinned_tofu=not session.v2)
-                if state is not None and state.authenticated else None
-            )
             doc = self._store.load()
-            existing = discovery.match_machine(doc, session.discovered)
-            if existing is not None:
-                if self._store.is_paired(existing.id):
-                    raise BargeError("usage", f"{existing.name} is already paired")
-                if existing.daemon_pin is not None and not session.v2:
-                    raise BargeError("refused", "this machine requires commit-reveal pairing")
-        except BargeError as exc:
-            session.status = "failed"
-            session.error = exc.message
-            return
-        local_id = (
-            existing.id
-            if existing is not None
-            else machine_id_from_name(session.discovered.name, taken=doc.ids())
-        )
-        display_name = (
-            existing.name
-            if existing is not None
-            else discovery.unique_display_name(doc, session.discovered.name)
-        )
-        try:
-            tailscale_name = safe_optional_host(
-                state.tailscale_name if state is not None else None,
-                "tailscale name",
-                existing.tailscale_name if existing is not None else "",
-            )
-            tailscale_ip = safe_optional_host(
-                state.tailscale_ip if state is not None else None,
-                "tailscale ip",
-                existing.tailscale_ip if existing is not None else "",
-            )
-            last_path = (
-                "lan"
-                if state is not None
-                else (existing.last_path if existing is not None else None)
-            )
-            config = MachineConfig.validated(
-                machine_id=local_id,
-                name=display_name,
-                host=session.discovered.address,
-                daemon_port=session.discovered.port,
-                mac=state.mac if state is not None and state.mac else "",
-                broadcast=(
-                    state.broadcast
-                    if state is not None and state.broadcast
-                    else (existing.broadcast if existing is not None else wol.DEFAULT_BROADCAST)
-                ),
-                wol_port=existing.wol_port if existing is not None else wol.DEFAULT_WOL_PORT,
-                delay_s=existing.delay_s if existing is not None else protocol.DEFAULT_POWER_DELAY_S,
-                daemon_machine_id=(
-                    state.machine_id
-                    if state is not None and state.machine_id
-                    else session.discovered.id
-                ),
-                client_id=client_id,
-                tailscale_name=tailscale_name,
-                tailscale_ip=tailscale_ip,
-                last_path=last_path,
-                daemon_pin=pin,
-            )
-            self._store.save_key(local_id, key.hex())
+            config = self._approved_config(doc, session, state, client_id)
+            self._store.save_key(config.id, key.hex())
             try:
-                self._store.save(doc.upsert(config, select=True))
+                select = isinstance(session.target, mdns.DiscoveredMachine)
+                self._store.save(doc.upsert(config, select=select))
             except BargeError:
-                self._store.unpair(local_id)
+                self._store.unpair(config.id)
                 raise
         except BargeError as exc:
             # A failed local save can leave an approved client on the daemon.
@@ -283,9 +235,41 @@ class PairFlow:
             return
 
         session.status = "approved"
-        session.machine_id = local_id
+        session.machine_id = config.id
         session.client_id = client_id
         self._on_paired(config, client_id)
+
+    def _approved_config(
+        self,
+        doc: MachinesDocument,
+        session: PairingSession,
+        state: Optional[protocol.DaemonState],
+        client_id: str,
+    ) -> MachineConfig:
+        target = session.target
+        daemon_id = session.daemon_machine_id
+        if state is not None and state.machine_id and daemon_id and state.machine_id != daemon_id:
+            raise BargeError("refused", "barged reported a different machine ID")
+        pin = (
+            protocol.DaemonPin.from_state(state, pinned_tofu=not session.v2)
+            if state is not None and state.authenticated else None
+        )
+        existing = (
+            doc.get(target.id) if isinstance(target, MachineConfig) else discovery.match_machine(doc, target)
+        )
+        if existing is not None and self._store.is_paired(existing.id):
+            raise BargeError("usage", f"{existing.name} is already paired")
+        if isinstance(target, MachineConfig):
+            if existing != target:
+                raise BargeError("refused", "saved machine settings changed during pairing. Try again")
+            if not session.v2 or pin is None:
+                raise BargeError("refused", "re-pairing requires authenticated commit-reveal pairing")
+            return replace(
+                target, daemon_machine_id=pin.machine_id, client_id=client_id, daemon_pin=pin,
+            )
+        if existing is not None and existing.daemon_pin is not None and not session.v2:
+            raise BargeError("refused", "this machine requires commit-reveal pairing")
+        return _discovered_config(doc, target, state, client_id, pin, existing)
 
     async def _state_after_approval(
         self,
@@ -295,8 +279,8 @@ class PairFlow:
     ) -> Optional[protocol.DaemonState]:
         """Fetch the daemon's state with the new credentials to learn MAC and IDs."""
         client = DaemonClient.for_lan(
-            session.discovered.address,
-            session.discovered.port,
+            session.client.host,
+            session.client.port,
             key,
             client_id=client_id,
             transport=self._transport,
@@ -309,3 +293,38 @@ class PairFlow:
                 # Old daemons let a later poll fill in missing details.
                 return None
             raise
+
+
+def _discovered_config(
+    doc: MachinesDocument,
+    found: mdns.DiscoveredMachine,
+    state: Optional[protocol.DaemonState],
+    client_id: str,
+    pin: Optional[protocol.DaemonPin],
+    existing: Optional[MachineConfig],
+) -> MachineConfig:
+    return MachineConfig.validated(
+        machine_id=existing.id if existing else machine_id_from_name(found.name, taken=doc.ids()),
+        name=existing.name if existing else discovery.unique_display_name(doc, found.name),
+        host=found.address,
+        daemon_port=found.port,
+        mac=state.mac if state and state.mac else "",
+        broadcast=(
+            state.broadcast if state and state.broadcast
+            else (existing.broadcast if existing else wol.DEFAULT_BROADCAST)
+        ),
+        wol_port=existing.wol_port if existing else wol.DEFAULT_WOL_PORT,
+        delay_s=existing.delay_s if existing else protocol.DEFAULT_POWER_DELAY_S,
+        daemon_machine_id=state.machine_id if state and state.machine_id else found.id,
+        client_id=client_id,
+        tailscale_name=safe_optional_host(
+            state.tailscale_name if state else None, "tailscale name",
+            existing.tailscale_name if existing else "",
+        ),
+        tailscale_ip=safe_optional_host(
+            state.tailscale_ip if state else None, "tailscale ip",
+            existing.tailscale_ip if existing else "",
+        ),
+        last_path="lan" if state else (existing.last_path if existing else None),
+        daemon_pin=pin,
+    )
